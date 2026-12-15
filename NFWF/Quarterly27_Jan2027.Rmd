@@ -7,7 +7,7 @@ output:
 ```{r VariableSet, echo = FALSE, warning = FALSE, message = FALSE}
 # Set your variables
 ReportEnd <- as.Date("2026-12-31")  # Report End Date
-Database = "OysterLocalMD20261123"  # Set the local database to use
+Database = "OysterLocalMD20261207"  # Set the local database to use
 Server = "localhost\\LOCALSQL" # Set the local Server to use
 ```
 
@@ -91,9 +91,7 @@ summarise_ALL <- function(data) {
            NumDrillDensityMean_raw = NumDrillsMean_raw * 4,
            NumDrillDensitySD_raw = NumDrillsSD_raw * 4,
            NumLegalDensityMean_raw = NumLegalMean_raw * 4,
-           NumLegalDensitySD_raw = NumLegalSD_raw * 4,
-           TotalWeightDensityMean_raw = TotalWeightMean_raw * 4,
-           TotalWeightDensitySD_raw = TotalWeightSD_raw * 4)
+           NumLegalDensitySD_raw = NumLegalSD_raw * 4)
   return(summarised_data)
 }
 
@@ -576,7 +574,7 @@ print(t_test_welchSH)
 # p < 0.001, which is HIGHLY statistically significant, These should not be treated together
 ```
 
-``` {r TotalWeight Model selection, eval = FALSE}
+``` {r TotalWeight Model selection, eval = TRUE}
 # Figure out which data distribution to use
 # ALL
 hist(QuadStats$TotalWeight) 
@@ -713,13 +711,7 @@ TotalWeightStats_Subtidal_modeled <- emmeans(TotalWeight_NFWF, ~ Treatment, type
   rename(TotalWeightMean_modeled = response,
          TotalWeightLower_modeled = asymp.LCL,
          TotalWeightUpper_modeled = asymp.UCL) %>%
-  mutate(TotalWeightMeanDensity_modeled = round((TotalWeightMean_modeled * 4), 1),
-         TotalWeightLowerDensity_modeled = round((TotalWeightLower_modeled * 4), 1),
-         TotalWeightUpperDensity_modeled = round((TotalWeightUpper_modeled * 4), 1)) %>%
-  select(-df) %>%
-  mutate(TotalWeightUpperDensity_modeled = case_when(
-    TotalWeightMean_modeled <= 0 ~ 0,
-    TRUE ~ TotalWeightUpperDensity_modeled))
+  select(-df) 
 
 # Generate raw mean and SD
 TotalWeightStats_Subtidal_RAW <- QuadStats %>%
@@ -742,21 +734,21 @@ TotalWeightStats_Subtidal_ALL <- left_join(TotalWeightStats_Subtidal_modeled,
 # By Project Group. For this report we will only show the current year
 TotalWeightStats_FIGURE_Subtidal <- TotalWeightStats_Subtidal_ALL %>%
   ggplot(aes(x = fct_inorder(as.factor(Treatment)), 
-             y = TotalWeightMeanDensity_modeled)) + 
+             y = TotalWeightMean_modeled)) + 
       geom_bar(stat = "identity", 
                position = position_dodge(width = 0.9)) +
-    geom_errorbar(aes(ymin = TotalWeightLowerDensity_modeled, 
-                      ymax = TotalWeightUpperDensity_modeled),
+    geom_errorbar(aes(ymin = TotalWeightLower_modeled, 
+                      ymax = TotalWeightUpper_modeled),
                       width = 0.3, 
                       position = position_dodge(width = 0.9)) + # Add error bars
       scale_x_discrete("Project Group", 
                        expand = c(0.05, 0), 
                        guide = guide_axis(angle = -45)) +
-      scale_y_continuous("Mean Sample Weight Density (kg / m2)", 
+      scale_y_continuous("Mean Sample Weight (kg / quadrat)", 
                          expand = c(0, 0),
-                         limits = c(0, ceiling(max(TotalWeightStats_Subtidal_ALL$TotalWeightUpperDensity_modeled, na.rm = TRUE)) * 1.05),
-                         breaks = pretty_breaks(n = 6)(c(0, ceiling(max(TotalWeightStats_Subtidal_ALL$TotalWeightUpperDensity_modeled, na.rm = TRUE))))) + 
-      ggtitle("Modeled Mean Sample Weight Density by Project Group in 2026") + 
+                         limits = c(0, ceiling(max(TotalWeightStats_Subtidal_ALL$TotalWeightUpper_modeled, na.rm = TRUE)) * 1.05),
+                         breaks = pretty_breaks(n = 6)(c(0, ceiling(max(TotalWeightStats_Subtidal_ALL$TotalWeightUpper_modeled, na.rm = TRUE))))) + 
+      ggtitle("Modeled Mean Sample Weight by Project Group in 2026") + 
       BaseForm +
       theme(legend.position = "bottom",
             plot.title = element_text(hjust = 0, vjust = 0)) 
@@ -770,25 +762,25 @@ print(TotalWeightStats_FIGURE_Subtidal)
 ### SUBTIDAL
 TotalWeightStats_TABLE_Subtidal <- TotalWeightStats_Subtidal_ALL %>%
   select(Treatment,
-         TotalWeightDensityMean_raw,
-         TotalWeightDensitySD_raw,
-         TotalWeightMeanDensity_modeled,
-         TotalWeightLowerDensity_modeled,
-         TotalWeightUpperDensity_modeled) 
+         TotalWeightMean_raw,
+         TotalWeightSD_raw,
+         TotalWeightMean_modeled,
+         TotalWeightLower_modeled,
+         TotalWeightUpper_modeled) 
 
 kable(TotalWeightStats_TABLE_Subtidal,
       digits = 1,
       col.names = c("Project Group",  
-      "Raw Mean Density", "Raw SD",
-      "Modeled Mean Density", "LCL 95%", "UCL 95%"),
-      caption = "Raw and Modeled Mean Substrate Densities on NFWF-2024 reefs in 2026. Density is expressed in kilograms per square meter. SD = Standard Deviation. LCL = Lower Confidence Limit. UCL = Upper Confidence Limit. ")
+      "Raw Mean Sample Weight", "Raw SD",
+      "Modeled Mean Sample Weight", "LCL 95%", "UCL 95%"),
+      caption = "Raw and Modeled Mean Sample Weights on NFWF-2024 reefs in 2026. Means are expressed in kilograms per quadrat. SD = Standard Deviation. LCL = Lower Confidence Limit. UCL = Upper Confidence Limit. ")
 
 
 ```
 
 
 
-``` {r NumLive Model selection, eval = FALSE}
+``` {r NumLive Model selection, eval = TRUE}
 # Figure out which data distribution to use
 # ALL
 # ALL
@@ -976,13 +968,13 @@ print(SH_Distribution_Report)
 ```
 
 
-``` {r SizeClass Model selection, eval = FALSE}
+``` {r SizeClass Model selection, eval = TRUE}
 ### Compare Ecological Size-Class Proportions (Captures Distribution Shape)
 # 1. Classify individual oysters into ecological size classes
 SH_classified <- ShellHeights_1 %>%
   mutate(SizeClass = factor(
     case_when(
-      ShellHeight < 25  ~ "Spat",
+      ShellHeight < 26  ~ "Spat",
       ShellHeight < 76  ~ "Seed",
       ShellHeight >= 76 ~ "Market"),
     levels = c("Spat", "Seed", "Market"))) %>% # Sets biological order for plots/tables
@@ -1211,14 +1203,7 @@ print(cld_sh_df)
 ```
 
 
-
-
-
-
-
-
-
-``` {r NumALLOys Model selection, eval = FALSE}
+``` {r NumALLOys Model selection, eval = TRUE}
 # Figure out which data distribution to use
 # ALL
 # ALL
@@ -1324,7 +1309,7 @@ pairwise_comparisons_ALLOys %>%
 ```
 
 
-``` {r NumDead Model selection, eval = FALSE}
+``` {r NumDead Model selection, eval = TRUE}
 # Figure out which data distribution to use
 # ALL
 # ALL
@@ -1424,7 +1409,7 @@ pairwise_comparisons_NumDead %>%
 ```
 
 
-``` {r DLRatio Model selection, eval = FALSE}
+``` {r DLRatio Model selection, eval = TRUE}
 #############
 ## Choose distribution family
 DLRatio_NFWF_binomial <- glmmTMB(cbind(NumDead, NumLive) ~ 1, 
@@ -1515,7 +1500,7 @@ pairwise_comparisons_DLRatio %>%
 ```
 
 
-``` {r NumLegal Model selection, eval = FALSE}
+``` {r NumLegal Model selection, eval = TRUE}
 # Figure out which data distribution to use
 # ALL
 # ALL
