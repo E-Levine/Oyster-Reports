@@ -13,11 +13,11 @@ This file compiles the monthly data for the specified date range. Cleaned data i
 knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
 
 Author <- c("E Levine Williams") #Change to your name
-Database <- "Oysters_26-04-29"  #Set the local database to use
+Database <- "Oysters_26-12-22"  #Set the local database to use
 Server = "localhost\\ERICALOCALSQL" #Set the local Server to use
 #######File locations required to be updated for use.
-Start_date <- as.Date("2026-04-01")
-End_date <- as.Date("2026-04-28")
+Start_date <- as.Date("2026-12-01")
+End_date <- as.Date("2026-12-28")
 data_file_location <- "../Monthly/Summary data/CERP_PBC_Monthly_Data.xlsx"#... UPDATE ....
 
 #Packages
@@ -67,51 +67,51 @@ dboFixedLocations <- tbl(con,in_schema("dbo", "FixedLocations")) %>%
 hsdbSampleEventWQ <- tbl(con,in_schema("hsdb", "SampleEventWQ")) %>%
   collect() %>% mutate(FixedLocationID = substring(SampleEventID, 19, 22)) %>% #Create FixedLocationID column and filter to matching IDs
   filter(FixedLocationID %in% dboFixedLocations$FixedLocationID & str_detect(SampleEventWQID, 'COLL')) %>% #Limit to COLL (dermo) data (Pre-2023, WQ is with RCRT. 2023+ is with COLL)
-  filter(as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") > Start_date & as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") < End_date)
+  filter(as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") >= Start_date & as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") <= End_date)
 dboSampleEventWQ <- tbl(con,in_schema("dbo", "SampleEventWQ")) %>%
   collect() %>% mutate(FixedLocationID = substring(SampleEventID, 19, 22)) %>% #Create FixedLocationID column and filter to matching IDs
   filter(FixedLocationID %in% dboFixedLocations$FixedLocationID & str_detect(SampleEventWQID, 'COLL')) %>% #Limit to COLL (dermo) data
-  filter(as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") > Start_date & as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") < End_date)
+  filter(as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") >= Start_date & as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") <= End_date)
 
 #Dermo
 hsdbDermo <- tbl(con,in_schema("hsdb", "Dermo")) %>%
   collect() %>% mutate(FixedLocationID = substring(SampleEventID, 19, 22)) %>% #Create FixedLocationID column and filter to matching IDs
   filter(FixedLocationID %in% dboFixedLocations$FixedLocationID) %>%
-  filter(as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") > Start_date & as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") < End_date)
+  filter(as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") >= Start_date & as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") <= End_date)
 dboDermo <- tbl(con,in_schema("dbo", "Dermo")) %>%
   collect() %>% mutate(FixedLocationID = substring(SampleEventID, 19, 22)) %>% #Create FixedLocationID column and filter to matching IDs
   filter(FixedLocationID %in% dboFixedLocations$FixedLocationID) %>%
-  filter(as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") > Start_date & as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") < End_date)
+  filter(as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") >= Start_date & as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") <= End_date)
 
 #Recruitment
 hsdbRcrt <- tbl(con,in_schema("hsdb", "Recruitment")) %>%
   collect() %>% mutate(FixedLocationID = substring(SampleEventID, 19, 22)) %>% #Create FixedLocationID column and filter to matching IDs
   filter(FixedLocationID %in% dboFixedLocations$FixedLocationID) %>%
-  filter(as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") > Start_date & as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") < End_date)
+  filter(as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") >= Start_date & as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") <= End_date)
 dboRcrt <- tbl(con,in_schema("dbo", "Recruitment")) %>%
   collect() %>% mutate(FixedLocationID = substring(SampleEventID, 19, 22)) %>% #Create FixedLocationID column and filter to matching IDs
   filter(FixedLocationID %in% dboFixedLocations$FixedLocationID) %>%
-  filter(as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") > Start_date & as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") < End_date)
+  filter(as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") >= Start_date & as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") <= End_date)
 
 #PBC Sediment
 hsdbSedi <- tbl(con,in_schema("hsdb", "SedimentTrap")) %>%
   collect() %>% mutate(FixedLocationID = substring(SampleEventID, 19, 22)) %>% #Create FixedLocationID column and filter to matching IDs
   filter(FixedLocationID %in% dboFixedLocations$FixedLocationID) %>%
-  filter(as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") > Start_date & as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") < End_date)
+  filter(as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") >= Start_date & as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") <= End_date)
 dboSedi <- tbl(con,in_schema("dbo", "SedimentTrap")) %>%
   collect() %>% mutate(FixedLocationID = substring(SampleEventID, 19, 22)) %>% #Create FixedLocationID column and filter to matching IDs
   filter(FixedLocationID %in% dboFixedLocations$FixedLocationID) %>%
-  filter(as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") > Start_date & as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") < End_date)
+  filter(as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") >= Start_date & as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") <= End_date)
 
 #Survey
 hsdbSrvy <- tbl(con,in_schema("hsdb", "SurveyQuadrat")) %>%
   collect() %>% mutate(FixedLocationID = substring(SampleEventID, 19, 22)) %>% #Create FixedLocationID column and filter to matching IDs
   filter(FixedLocationID %in% dboFixedLocations$FixedLocationID) %>%
-  filter(as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") > Start_date & as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") < End_date)
+  filter(as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") >= Start_date & as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") <= End_date)
 dboSrvy <- tbl(con,in_schema("dbo", "SurveyQuadrat")) %>%
   collect() %>% mutate(FixedLocationID = substring(SampleEventID, 19, 22)) %>% #Create FixedLocationID column and filter to matching IDs
   filter(FixedLocationID %in% dboFixedLocations$FixedLocationID) %>%
-  filter(as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") > Start_date & as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") < End_date)
+  filter(as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") >= Start_date & as.Date(substr(SampleEventID, 8, 15), format = "%Y%m%d") <= End_date)
 
 DBI::dbDisconnect(con)
 #
