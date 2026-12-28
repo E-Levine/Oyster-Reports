@@ -13,7 +13,7 @@ params:
 ---
 
 ```{r setup, include=FALSE}
-knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+knitr::opts_chunk$set(echo = FALSE, cache = FALSE, warning = FALSE, message = FALSE)
 # make sure to check flow scale ranges when plotting Sal/Flow plots
 Estuary_code <- c("LW", "LW-L", "LW-R")
 Start_date <- as.Date(params$Start_date, format = "%Y-%m-%d")
@@ -30,6 +30,7 @@ pacman::p_load(odbc, DBI, dbplyr,
   DT, openxlsx, readxl,        #Excel
   lubridate, zoo,         #Dates
   glmmTMB, purrr, emmeans, car, broom, multcomp, lmerTest,#Analyses
+  minpack.lm, quantreg, #curve fit
   knitr, kableExtra, scales, gt, gtExtras, 
   ggpubr, ggpattern, magick, flextable,
   gridExtra, grid,
@@ -89,6 +90,7 @@ Positions <- c("N" = "North", "S" = "South")
 Position_fill <- scale_fill_manual("", labels = Positions, values = Stat_pal2, na.value = "#999999")
 Position_color <- scale_color_manual("", labels = Positions, values = Stat_pal2, na.value = "#999999")
 #
+flow_preds <- seq(0, 6000, length.out = 10000)
 #
 # Hyperbolic model
 fit_flow_models <- function(flow_data, associated_data, flow_col = "Mean_Flow", other_col = "Mean_Salinity"){
@@ -216,9 +218,9 @@ fit_flow_turb_models <- function(flow_data,
       
       # Merge by date
       combined <- suppressWarnings(dplyr::inner_join(other_sub, flow_sub, by = time_col) %>%
-        tidyr::drop_na() %>%
-        mutate(logFlow = log10(.data[[flow_col]] + 1),
-               logOther = log10(.data[[other_col]] + 1)))
+                                     tidyr::drop_na() %>%
+                                     mutate(logFlow = log10(.data[[flow_col]] + 1),
+                                            logOther = log10(.data[[other_col]] + 1)))
       
       # Model name
       model_name <- paste(
@@ -550,6 +552,210 @@ ggplot_quad_fit <- function(resultsdf,
 }
 #
 #
+# Calculate flow at specified salinity (from HSM curves)
+flow_at_salinity_hyp2 <- function(results, target_sal, data_lookup) {
+  # results: output from fit_salinity_flow_models (list of summaries or error messages)
+  # target_sal: target salinity value
+  # data_lookup: named list of data frames used in each model
+  #              must include columns: salinity, flow
+  # Initialize a data frame to store results
+  flow_results <- data.frame(
+    salinity_station = character(),
+    flow_station = character(),
+    flow_min         = numeric(),
+    flow_max         = numeric(),
+    flow_at_target = numeric(),
+    status = character(),
+    stringsAsFactors = FALSE
+  )
+  # Loop through each result
+  for (model_name in names(results)) {
+    result <- results[[model_name]]
+    
+    # Split the model name to get salinity and flow stations (assuming format: sal_station_flow_station)
+    parts <- str_split(model_name, "_", n = 2)[[1]]
+    sal_station_clean <- parts[1]
+    flow_station_clean <- parts[2]
+    
+    flow_min <- NA
+    flow_max <- NA
+    flow_val <- NA
+    status   <- "Failed fit"
+    #
+    # Successful fit ----
+    if (is.list(result) &&
+    !is.null(result$summary) &&
+    inherits(result$summary, "summary.nls")) {
+      # Successful fit: extract coefficients and compute flow
+      p <- coef(result$model)
+      y0 <- p[1]
+      a  <- p[2]
+      b  <- p[3]
+      
+      if (target_sal <= y0) {
+        status <- "Target salinity < y0"
+      } else {
+        flow_val <- (a * b) / (target_sal - y0) - b
+        status <- "Success"
+      }
+    }
+    #
+    # All flow in ideal salinity range ----
+    if (is.na(flow_val) && model_name %in% names(data_lookup)) {
+      dat <- data_lookup[[model_name]]
+      
+      if (target_sal <= min(dat$Mean_Salinity, na.rm = TRUE) ||
+          target_sal >= max(dat$Mean_Salinity, na.rm = TRUE)) {
+        
+        flow_min <- min(dat$Mean_Flow, na.rm = TRUE)
+        flow_max <- max(dat$Mean_Flow, na.rm = TRUE)
+        status   <- "All flows within target range; returning flow bounds"
+        
+        if(target_sal <= min(dat$Mean_Salinity, na.rm = TRUE)){
+          flow_val <- flow_max
+        } else if(target_sal >= max(dat$Mean_Salinity, na.rm = TRUE)){
+          flow_val <- flow_min
+        }
+      }
+    }
+    # Append to results data frame ----
+    flow_results <- rbind(
+      flow_results, 
+      data.frame(
+        salinity_station = sal_station_clean,
+        flow_station = flow_station_clean,
+        flow_min = flow_min,
+        flow_max = flow_max,
+        flow_at_target = flow_val,
+        status = status,
+        stringsAsFactors = FALSE
+      ))
+  }
+  return(flow_results)
+}
+#
+#
+extract_model_coefficients <- function(models, sep = "_") {
+  
+  coef_df <- purrr::imap_dfr(models, function(model_info, model_name) {
+    
+    # Extract actual model ----
+    if (is.list(model_info) && "model" %in% names(model_info)) {
+      model <- model_info$model
+    } else {
+      model <- model_info
+    }
+    #
+    # Split model name -----
+    stations <- strsplit(model_name, sep, fixed = TRUE)[[1]]
+    
+    other_station <- stations[1]
+     flow_station <- if (length(stations) >= 2) stations[2] else NA_character_ #flow_station <- stations[2]
+    #
+    # Determine model type -----
+    model_type <- dplyr::case_when(
+      inherits(model, "rq") ~ "quantile",
+      inherits(model, "lm") ~ "linear",
+      inherits(model, "nls") ~ "nls",
+      TRUE ~ class(model)[1]
+    )
+    #
+    # Extract coefficents ------
+     coef_df <- tibble::tibble()
+     if (inherits(model, c("rq", "lm", "nls"))) {
+       
+       coefs <- tryCatch(
+         coef(model),
+         error = function(e) NULL
+       )
+       
+       if (!is.null(coefs)) {
+         coef_df <- tibble::as_tibble(as.list(coefs))
+       } else {
+         model_type <- "Failed fit"
+       }
+       
+     } else {
+       model_type <- "Failed fit"
+     }
+     
+     # Calculate R2 / pseudo-R2 ----
+     tau <- NA_real_                  
+     fit_stat <- NA_real_             
+     fit_stat_type <- NA_character_   
+     
+     if (model_type == "quantile" && ncol(coef_df) > 0) {
+       
+       tryCatch({
+         
+         tau <- model$tau
+         dat <- model$model
+         y <- model.response(dat)
+         yhat <- predict(model)
+         
+         rho <- function(u, tau) {
+           u * (tau - (u < 0))
+         }
+         
+         loss_model <- sum(rho(y - yhat, tau))
+         
+         yhat_null <- rep(
+           quantile(y, probs = tau, na.rm = TRUE),
+           length(y)
+         )
+         
+         loss_null <- sum(rho(y - yhat_null, tau))
+         
+         fit_stat <- 1 - loss_model / loss_null
+         fit_stat_type <- "pseudo-R2"
+         
+       }, error = function(e) {
+         fit_stat <<- NA_real_
+       })
+       
+     } else if (model_type == "linear" && ncol(coef_df) > 0) {
+       
+       tryCatch({
+         fit_stat <- summary(model)$r.squared
+         fit_stat_type <- "R2"
+       }, error = function(e) {
+         fit_stat <<- NA_real_
+       })
+       
+     } else if (model_type == "nls" && ncol(coef_df) > 0) {
+       
+       tryCatch({
+         
+         y <- model$m$resid() + model$m$fitted()
+         yhat <- model$m$fitted()
+         
+         fit_stat <- 1 - sum((y - yhat)^2) /
+           sum((y - mean(y, na.rm = TRUE))^2)
+         
+         fit_stat_type <- "R2-like"
+         
+       }, error = function(e) {
+         fit_stat <<- NA_real_
+       })
+     }
+    # Convert coefficient vector to one-row data frame
+    #coefs <- as.data.frame(model$coefficients) %>% rownames_to_column()
+    tibble::tibble(
+      model_name = model_name,
+      other_station = other_station,
+      flow_station = flow_station,
+      model_type = model_type,
+      tau = tau,
+      fit_stat = fit_stat,
+      fit_stat_type = fit_stat_type
+    ) %>%
+      dplyr::bind_cols(coef_df)
+
+  })
+  
+  coef_df %>% dplyr::select(where(~ !all(is.na(.))))
+}
+#
 #
 #
 ```
@@ -557,16 +763,25 @@ ggplot_quad_fit <- function(resultsdf,
 ```{r Data gather from summary files, include=FALSE}
 #
 # Salinity 
-Sal_day_s <-  readWorkbook("Data/LWL_WQ_Data.xlsx", sheet = 'Sali_raw', detectDates = TRUE, check.names = TRUE)
-Sal_mon_s <-  readWorkbook("Data/LWL_WQ_Data.xlsx", sheet = 'MeanSalinity', detectDates = TRUE, check.names = TRUE)
+Sal_day_s <-  readWorkbook("Data/LWL_WQ_Data_report.xlsx", sheet = 'Sali_raw', detectDates = TRUE, check.names = TRUE)
+Sal_mon_s <-  readWorkbook("Data/LWL_WQ_Data_report.xlsx", sheet = 'MeanSalinity', detectDates = TRUE, check.names = TRUE)
 #
 # Sediment
 Sedi_sta <- readWorkbook("Data/LWL_WQ_Data.xlsx", sheet = 'Sediment_sta', detectDates = TRUE, check.names = TRUE)
 Sedi_pos <- readWorkbook("Data/LWL_WQ_Data.xlsx", sheet = 'Sediment_sec', detectDates = TRUE, check.names = TRUE)
 #
+Sedi_res <- readWorkbook("Output/LWL_Flow_Summary.xlsx", sheet = 'F_sediSUM_sta', detectDates = TRUE, check.names = TRUE)
+Sedi_pos_res <- readWorkbook("Output/LWL_Flow_Summary.xlsx", sheet = 'F_sediSUM_sec', detectDates = TRUE, check.names = TRUE)
+OrgWT_res <- readWorkbook("Output/LWL_Flow_Summary.xlsx", sheet = 'F_orwtSUM_sta', detectDates = TRUE, check.names = TRUE)
+OrgW_pos_res <- readWorkbook("Output/LWL_Flow_Summary.xlsx", sheet = 'F_orwtSUM_sec', detectDates = TRUE, check.names = TRUE)
+OrgPT_res <- readWorkbook("Output/LWL_Flow_Summary.xlsx", sheet = 'F_orptSUM_sta', detectDates = TRUE, check.names = TRUE)
+OrgP_pos_res <- readWorkbook("Output/LWL_Flow_Summary.xlsx", sheet = 'F_orptSUM_sec', detectDates = TRUE, check.names = TRUE)
+#
+#
 # Flow
-Flow_raw <- readWorkbook("Data/LWL_WQ_Data.xlsx", sheet = 'Flow_df', detectDates = TRUE, check.names = TRUE)
-Flow_mean_raw <- readWorkbook("Data/LWL_WQ_Data.xlsx", sheet = 'Flow_mean_df', detectDates = TRUE, check.names = TRUE)
+Flow_raw <- readWorkbook("Data/LWL_WQ_Data_report.xlsx", sheet = 'Flow_df', detectDates = TRUE, check.names = TRUE)
+Flow_mean_raw <- readWorkbook("Data/LWL_WQ_Data_report.xlsx", sheet = 'Flow_mean_df', detectDates = TRUE, check.names = TRUE)
+Sedi_flow <- readWorkbook("Output/LWL_Flow_Summary.xlsx", sheet = 'Sedi_df', detectDates = TRUE, check.names = TRUE)
 #
 # Turbidity
 Turb_day <- readWorkbook("Data/LWL_WQ_Data.xlsx", sheet = 'Turb_raw', detectDates = TRUE, check.names = TRUE)
@@ -576,55 +791,254 @@ Turb_mon <- readWorkbook("Data/LWL_WQ_Data.xlsx", sheet = 'MeanTurbidity', detec
 ```
 
 The following figures are presented for the final report covering `r Start_date %>% format("%B %Y")` through `r End_date %>% format("%B %Y")`.
+\n
+\n
+*Flow vs salinity*
 
-```{r Mean flow 14-day models, include=FALSE}
+```{r Mean flow month model}
 #
-m_flow14_sald <- fit_flow_models(
-  flow_data = Flow_mean_raw %>% 
-    dplyr::select(Analysis_Date, Date, Mean14_North, Mean14_South) %>% 
-    pivot_longer(cols = c(contains("Mean")), names_to = "Station", values_to = "Flow") %>%
-    mutate(Station = gsub("(.*)_","",Station)),
-  associated_data = Sal_day_s %>% 
-    dplyr::select(-LWMean) %>% 
-    pivot_longer(cols = c(LWL20_Sali, LWL19_Sali), names_to = c("Station", ".value"), names_pattern = "(.*)_(.*)"),
+FlowMon <-Flow_raw %>% 
+  group_by(Analysis_Date) %>%
+  summarise(Flow = mean(LWSum, na.rm = T)) %>% 
+  mutate(Date = Analysis_Date, 
+         Station = "FlowSta")
+SalMon <- Sal_day_s %>% 
+  group_by(Analysis_Date) %>% 
+  summarise(Sal = mean(LWAvgMean, na.rm = T)) %>% 
+  mutate(Date = Analysis_Date, 
+         Station = "SalSta")
+#
+#
+m_flow_sal <- fit_flow_models(
+  flow_data = FlowMon,
+  associated_data = SalMon,
   flow_col = "Flow",
-  other_col = "Sali")
+  other_col = "Sal")
 #
-m_flow14_sald <- filter_models(m_flow14_sald, c("LWL20_South", "LWL19_North"), 
-                               mode = "remove")
+
+cat("\n
+    Mean monthly flow vs mean monthly salinity:
+    \n")
+#
+rbind(
+  flow_at_salinity_hyp2(m_flow_sal$models, 10, m_flow_sal$data_lookup) %>% mutate(Sal = "min", Flow = "max"), 
+  flow_at_salinity_hyp2(m_flow_sal$models, 20, m_flow_sal$data_lookup) %>% mutate(Sal = "max", Flow = "min")) %>%
+  gt()
+extract_model_coefficients(m_flow_sal$models) %>% 
+  gt()
+cat("\n\n")
 #
 #
 #
 ```
 
-```{r Flow vs salinity Figure, fig.cap = "**Figure 1.** Non-linear relationship between mean rolling 14-day flow rate into Lake Worth Lagoon and mean daily salinity as recorded by the South Florida Water Management District. Parameters were recorded at S155 and S44 structures and the LWL20 logger for North stations and at S155 and S41 structures and LWL19 logger for South stations. Pale green bar denotes salinity optima band.", fig.height = 5, fig.width = 8, fig.fullwidth=TRUE}
+```{r Flow vs salinity monthly Figure, fig.cap = "**Figure 1A.** Non-linear relationship between mean monthly flow rate (cfs) into Lake Worth Lagoon and mean monthly salinity as recorded by the South Florida Water Management District. Parameters were recorded at S155, S44, and S41 flow structures and the LWL20 and LWL19 salinity loggers. Pale green bar denotes salinity optima band.", fig.height = 5, fig.width = 8, fig.fullwidth=TRUE}
+#
+#
+
+fit1A <- m_flow_sal$models$SalSta_FlowSta$summary
+
+# Model data
+df1A <- m_flow_sal$data_lookup$SalSta_FlowSta
+#
+# Model predictions
+pred_df1A <- data.frame(
+      flow = flow_preds,
+      fitted = coef(fit1A)[1] + (coef(fit1A)[2] * coef(fit1A)[3])/(coef(fit1A)[3] + flow_preds)) %>% 
+  rename("Flow" = flow)
+#
+cat("\n Estimated flow at closest values to 10 and 20 salinity \n")
+rbind(pred_df1A %>%
+        slice_min(abs(fitted - 20), n = 1),
+      pred_df1A %>%
+  slice_min(abs(fitted - 10), n = 1)) %>%
+  gt()
+cat("\n \n")
+#
+df1A %>%
+  ggplot(aes(Flow, Sal)) +
+  annotate("rect",
+           xmin = -Inf, xmax = Inf,
+           ymin = 10, ymax = 20,
+           alpha = 0.6, fill = "#B8FFB8") +
+  geom_point(color = "gray30", size = 3) +
+  geom_line(data = pred_df1A,
+            aes(x = Flow, 
+                y = fitted),
+            color = "blue",
+            linewidth = 1.4) +
+  geom_vline(xintercept = 1811.277, color = "red", linewidth = 1.25)+
+  ggtitle("Lake Worth Lagoon")+
+  scale_x_continuous("Mean monthly flow (cfs)", expand=c(0,0), limits = c(0, 6000)) +
+  scale_y_continuous("Mean monthly salinty", expand=c(0,0), limits = c(0, 40)) +
+  BaseForm + PlotTitle
+#
+#
+#
+```
+
+```{r Mean flow day model}
+#
+cat("\n \n")
+cat("\n \n")
+FlowDa <-Flow_raw %>% 
+  group_by(Date) %>%
+  summarise(Flow = mean(LWSum, na.rm = T)) %>% 
+  mutate(Station = "FlowSta")
+SalDa <- Sal_day_s %>% 
+  group_by(Date) %>% 
+  summarise(Sal = mean(LWAvgMean, na.rm = T)) %>% 
+  mutate(Station = "SalSta")
+#
+#
+m_flow_salD <- fit_flow_models(
+  flow_data = FlowDa,
+  associated_data = SalDa,
+  flow_col = "Flow",
+  other_col = "Sal")
+#
+#
+cat("\n
+    Mean daily flow vs mean daily salinity:
+    \n")
+rbind(
+  flow_at_salinity_hyp2(m_flow_salD$models, 10, m_flow_salD$data_lookup) %>% mutate(Sal = "min", Flow = "max"), 
+  flow_at_salinity_hyp2(m_flow_salD$models, 20, m_flow_salD$data_lookup) %>% mutate(Sal = "max", Flow = "min")) %>%
+  gt()
+
+extract_model_coefficients(m_flow_salD$models) %>% 
+  rename("salinity_station" = other_station) %>%
+  gt()
+#
+#
+cat("\n \n")
+#
+```
+
+```{r Flow vs salinity daily Figure, fig.cap = "**Figure 1B.** Non-linear relationship between mean daily flow rate (cfs) into Lake Worth Lagoon and mean daily salinity as recorded by the South Florida Water Management District. Parameters were recorded at S155, S44, and S41 flow structures and the LWL20 and LWL19 salinity loggers. Pale green bar denotes salinity optima band.", fig.height = 5, fig.width = 8, fig.fullwidth=TRUE}
 #
 #
 #
 # Model fit 
-fitN <- m_flow14_sald$models[["LWL20_North"]]$summary
-fitS <- m_flow14_sald$models[["LWL19_South"]]$summary
+fit1B <- m_flow_salD$models$SalSta_FlowSta$summary
 #
 # Model data
-dfN <- m_flow14_sald$data_lookup[["LWL20_North"]]
-dfS <- m_flow14_sald$data_lookup[["LWL19_South"]]
+df1B <- m_flow_salD$data_lookup$SalSta_FlowSta
+#
+# Model predictions
+pred_df1B <- data.frame(
+      flow = flow_preds,
+      fitted = coef(fit1B)[1] + (coef(fit1B)[2] * coef(fit1B)[3])/(coef(fit1B)[3] + flow_preds)) %>% 
+  rename("Flow" = flow)
+#
+cat("\n Estimated flow at closest values to 10 and 20 salinity \n")
+rbind(pred_df1B %>%
+        slice_min(abs(fitted - 20), n = 1),
+      pred_df1B %>%
+  slice_min(abs(fitted - 10), n = 1)) %>%
+  gt()
+cat("\n \n")
+#
+df1B %>%
+  ggplot(aes(Flow, Sal)) +
+  annotate("rect",
+           xmin = -Inf, xmax = Inf,
+           ymin = 10, ymax = 20,
+           alpha = 0.6, fill = "#B8FFB8") +
+  geom_point(color = "gray30", size = 3) +
+  geom_line(data = pred_df1B,
+            aes(x = Flow, 
+                y = fitted),
+            color = "blue",
+            linewidth = 1.4) +
+  geom_vline(xintercept = 2367.674, color = "red", linewidth = 1.25)+
+  ggtitle("Lake Worth Lagoon")+
+  scale_x_continuous("Mean daily flow (cfs)", expand=c(0,0), limits = c(0, 6000)) +
+  scale_y_continuous("Mean daily salinty", expand=c(0,0), limits = c(0, 40)) +
+  BaseForm + PlotTitle
+#
+#
+#
+```
+
+```{r Mean flow 7-day models}
+#
+#
+cat("\n\n")
+cat("\n\n")
+#
+m_flow7_sald <- fit_flow_models(
+  flow_data = Flow_mean_raw %>% 
+    dplyr::select(Analysis_Date, Date, Mean7_North, Mean7_South) %>% 
+    pivot_longer(cols = c(contains("Mean")), names_to = "Station", values_to = "Flow") %>%
+    mutate(Station = gsub("(.*)_","",Station)),
+  associated_data = Sal_day_s %>% 
+    dplyr::select(-LWAvgMean) %>% 
+    rename_with(~ str_remove(.x, "(?<=^[^_]{0,100}_[^_]{0,100})_.*")) %>%
+    pivot_longer(cols = contains("Sali"), names_to = c("Station", ".value"), names_pattern = "(.*)_(.*)"),
+  flow_col = "Flow",
+  other_col = "Sali")
+#
+m_flow7_sald <- filter_models(m_flow7_sald, c("LWL20_South", "LWL19_North"), 
+                               mode = "remove")
+#
+cat("\n
+    Mean 7-day flow vs mean daily salinity:
+    \n")
+rbind(
+  flow_at_salinity_hyp2(m_flow7_sald$models, 10, m_flow7_sald$data_lookup) %>% mutate(Sal = "min", Flow = "max"), 
+  flow_at_salinity_hyp2(m_flow7_sald$models, 20, m_flow7_sald$data_lookup) %>% mutate(Sal = "max", Flow = "min")) %>%
+  gt()
+extract_model_coefficients(m_flow7_sald$models) %>% 
+  rename("salinity_station" = other_station) %>%
+  gt()
+#
+#
+cat("\n\n")
+#
+#
+#
+```
+
+```{r Flow vs salinity Figure, fig.cap = "**Figure 1C.** Non-linear relationship between mean rolling 7-day flow rate (cfs) into Lake Worth Lagoon and mean daily salinity as recorded by the South Florida Water Management District. Parameters were recorded at S155 and S44 structures and the LWL20 logger for North stations and at S155 and S41 structures and LWL19 logger for South stations. Pale green bar denotes salinity optima band.", fig.height = 5, fig.width = 8, fig.fullwidth=TRUE}
+#
+#
+#
+# Model fit 
+fitN <- m_flow7_sald$models[["LWL20_North"]]$summary
+fitS <- m_flow7_sald$models[["LWL19_South"]]$summary
+#
+# Model data
+dfN <- m_flow7_sald$data_lookup[["LWL20_North"]]
+dfS <- m_flow7_sald$data_lookup[["LWL19_South"]]
 #
 # Model predictions
 pred_dfN <- data.frame(
-      flow = seq(min(dfN$Flow),
-                max(dfN$Flow),
-                length.out = 300),
-      fitted = coef(fitN)[1] + (coef(fitN)[2] * coef(fitN)[3])/(coef(fitN)[3] + seq(min(dfN$Flow), max(dfN$Flow), length.out = 300))) %>% 
+      flow = flow_preds,
+      fitted = coef(fitN)[1] + (coef(fitN)[2] * coef(fitN)[3])/(coef(fitN)[3] + flow_preds)) %>% 
   rename("Flow" = flow)
 pred_dfS <- data.frame(
-      flow = seq(min(dfS$Flow),
-                max(dfS$Flow),
-                length.out = 300),
-      fitted = coef(fitS)[1] + (coef(fitS)[2] * coef(fitS)[3])/(coef(fitS)[3] + seq(min(dfS$Flow), max(dfS$Flow), length.out = 300))) %>% 
+      flow = flow_preds,
+      fitted = coef(fitS)[1] + (coef(fitS)[2] * coef(fitS)[3])/(coef(fitS)[3] + flow_preds)) %>% 
   rename("Flow" = flow)
 #
+cat("\nEstimated flow at closest values to 10 and 20 salinity\n")
+cat("North")
+rbind(pred_dfN %>%
+        slice_min(abs(fitted - 20), n = 1),
+      pred_dfN %>%
+  slice_min(abs(fitted - 10), n = 1)) %>%
+  gt()
+cat("\nSouth\n")
+rbind(pred_dfS %>%
+        slice_min(abs(fitted - 20), n = 1),
+      pred_dfS %>%
+  slice_min(abs(fitted - 10), n = 1)) %>%
+  gt()
+cat("\n\n")
 #
-ggarrange(
+#
+NSplot <- ggarrange(
   dfN %>%
   ggplot(aes(Flow, Sali)) +
   annotate("rect",
@@ -636,11 +1050,12 @@ ggarrange(
             aes(x = Flow, 
                 y = fitted),
             color = "blue",
-            linewidth = 1.2) +
+            linewidth = 1.4) +
+  geom_vline(xintercept = 481.2157, color = "red", linewidth = 1.25)+
   ggtitle("North")+
-  scale_x_continuous("Flow (cfs)", expand=c(0,0), limits = c(0, 1200)) +
-  scale_y_continuous("Salinty", expand=c(0,0), limits = c(0, 40)) +
-  BaseForm + PlotTitle,
+  scale_x_continuous("Mean 14-day flow (cfs)", expand=c(0,0), limits = c(0, 4000)) +
+  scale_y_continuous("Mean daily salinty", expand=c(0,0), limits = c(0, 40)) +
+  BaseForm + PlotTitle + theme(axis.title.x = element_blank()),
   #
   dfS %>%
     ggplot(aes(Flow, Sali)) +
@@ -653,18 +1068,29 @@ ggarrange(
               aes(x = Flow, 
                   y = fitted),
               color = "blue",
-              linewidth = 1.2) +
+              linewidth = 1.4) +
+    geom_vline(xintercept = 2932.4180, color = "red", linewidth = 1.25)+
+    geom_vline(xintercept = 674.3085, color = "red", linewidth = 1.25)+
     ggtitle("South")+
-    scale_x_continuous("Flow (cfs)", expand=c(0,0), limits = c(0, 1200)) +
-    scale_y_continuous("", expand=c(0,0), limits = c(0, 40)) +
-    BaseForm + PlotTitle)
+    scale_x_continuous("Mean 14-day flow (cfs)", expand=c(0,0), limits = c(0, 4000)) +
+    scale_y_continuous("Mean daily salinity", expand=c(0,0), limits = c(0, 40)) +
+    BaseForm + PlotTitle + theme(axis.title.x = element_blank()) + theme(axis.title.y = element_blank()),
+  nrow = 1, ncol = 2)
+#
+#
+annotate_figure(
+  NSplot,
+  bottom = text_grob("Mean 7-day flow (cfs)", size = 17, family = "serif")
+)
 #
 #
 #
 ```
 
-```{r Mean monthly flow salinity models, include=FALSE}
+```{r Mean monthly flow salinity NS models}
 #
+cat("\n\n")
+cat("\n\n")
 # BEST: NC-North, SC-South
 #
 m_flowm_salm <- fit_flow_models(
@@ -682,39 +1108,63 @@ m_flowm_salm <- fit_flow_models(
 m_flowm_salm <- filter_models(m_flowm_salm, c("NC_South", "SC_North"), 
                                mode = "remove")
 #
+cat("\n
+    Mean monthly vs mean monthly salinity:
+    \n")
+rbind(
+  flow_at_salinity_hyp2(m_flowm_salm$models, 10, m_flowm_salm$data_lookup) %>% mutate(Sal = "min", Flow = "max"), 
+  flow_at_salinity_hyp2(m_flowm_salm$models, 20, m_flowm_salm$data_lookup) %>% mutate(Sal = "max", Flow = "min")) %>%
+  gt()
+
+extract_model_coefficients(m_flowm_salm$models) %>% 
+  rename("salinity_station" = other_station) %>%
+  gt()
+#
+#
+#
+cat("\n\n")
+#
 #
 #
 ```
 
-```{r Flow vs salinity monthly Figure, fig.cap = "**Figure 2.** Non-linear relationship between mean monthly flow rate into Lake Worth Lagoon and mean monthly salinity as recorded by the South Florida Water Management District. Pale green bar denotes salinity optima band.", fig.height = 5, fig.width = 8, fig.fullwidth=TRUE}
-#
+```{r Flow vs salinity monthly NS Figure, fig.cap = "**Figure 2.** Non-linear relationship between mean monthly flow rate (cfs) into Lake Worth Lagoon and mean monthly salinity as recorded by the South Florida Water Management District. Parameters were recorded at S155 and S44 structures and the LWL20 logger for North stations and at S155 and S41 structures and LWL19 logger for South stations. Pale green bar denotes salinity optima band.", fig.height = 5, fig.width = 8, fig.fullwidth=TRUE}
 #
 #
 # Model fit 
-fitN <- m_flowm_salm$models[["NC_North"]]$summary
-fitS <- m_flowm_salm$models[["SC_South"]]$summary
+fitN2 <- m_flowm_salm$models[["NC_North"]]$summary
+fitS2 <- m_flowm_salm$models[["SC_South"]]$summary
 #
 # Model data
-dfN <- m_flowm_salm$data_lookup[["NC_North"]]
-dfS <- m_flowm_salm$data_lookup[["SC_South"]]
+dfN2 <- m_flowm_salm$data_lookup[["NC_North"]]
+dfS2 <- m_flowm_salm$data_lookup[["SC_South"]]
 #
 # Model predictions
-pred_dfN <- data.frame(
-      flow = seq(min(dfN$Flow),
-                max(dfN$Flow),
-                length.out = 300),
-      fitted = coef(fitN)[1] + (coef(fitN)[2] * coef(fitN)[3])/(coef(fitN)[3] + seq(min(dfN$Flow), max(dfN$Flow), length.out = 300))) %>% 
+pred_dfN2 <- data.frame(
+      flow = flow_preds,
+      fitted = coef(fitN)[1] + (coef(fitN)[2] * coef(fitN)[3])/(coef(fitN)[3] + flow_preds)) %>% 
   rename("Flow" = flow)
-pred_dfS <- data.frame(
-      flow = seq(min(dfS$Flow),
-                max(dfS$Flow),
-                length.out = 300),
-      fitted = coef(fitS)[1] + (coef(fitS)[2] * coef(fitS)[3])/(coef(fitS)[3] + seq(min(dfS$Flow), max(dfS$Flow), length.out = 300))) %>% 
+pred_dfS2 <- data.frame(
+      flow = flow_preds,
+      fitted = coef(fitS)[1] + (coef(fitS)[2] * coef(fitS)[3])/(coef(fitS)[3] + flow_preds)) %>% 
   rename("Flow" = flow)
 #
+cat("\nEstimated flow at closest values to 10 and 20 salinity\n")
+rbind(pred_dfN2 %>%
+        slice_min(abs(fitted - 20), n = 1),
+      pred_dfN2 %>%
+  slice_min(abs(fitted - 10), n = 1)) %>%
+  gt()
+cat("\n")
+rbind(pred_dfS2 %>%
+        slice_min(abs(fitted - 20), n = 1),
+      pred_dfS2 %>%
+  slice_min(abs(fitted - 10), n = 1)) %>%
+  gt()
+cat("\n\n")
 #
-ggarrange(
-  dfN %>%
+NSplot2 <- ggarrange(
+  dfN2 %>%
   ggplot(aes(Flow, Sali)) +
   annotate("rect",
            xmin = -Inf, xmax = Inf,
@@ -725,13 +1175,14 @@ ggarrange(
             aes(x = Flow, 
                 y = fitted),
             color = "blue",
-            linewidth = 1.2) +
+            linewidth = 1.4) +
   ggtitle("North")+
-  scale_x_continuous("Flow (cfs)", expand=c(0,0), limits = c(0, 1200)) +
-  scale_y_continuous("Salinty", expand=c(0,0), limits = c(0, 40)) +
-  BaseForm + PlotTitle,
+  geom_vline(xintercept = 478.8479, color = "red", linewidth = 1.25)+
+  scale_x_continuous("Flow (cfs)", expand=c(0,0), limits = c(0, 4000)) +
+  scale_y_continuous("Mean monthly salinty", expand=c(0,0), limits = c(0, 40)) +
+  BaseForm + PlotTitle + theme(axis.title.x = element_blank()),
   #
-  dfS %>%
+  dfS2 %>%
     ggplot(aes(Flow, Sali)) +
     annotate("rect",
              xmin = -Inf, xmax = Inf,
@@ -742,11 +1193,1792 @@ ggarrange(
               aes(x = Flow, 
                   y = fitted),
               color = "blue",
-              linewidth = 1.2) +
+              linewidth = 1.4) +
     ggtitle("South")+
-    scale_x_continuous("Flow (cfs)", expand=c(0,0), limits = c(0, 1200)) +
+    geom_vline(xintercept = 2841.2841, color = "red", linewidth = 1.25)+
+    geom_vline(xintercept = 694.8695, color = "red", linewidth = 1.25)+
+    scale_x_continuous("Flow (cfs)", expand=c(0,0), limits = c(0, 4000)) +
     scale_y_continuous("", expand=c(0,0), limits = c(0, 40)) +
-    BaseForm + PlotTitle)
+    BaseForm + PlotTitle + theme(axis.title.x = element_blank()) + theme(axis.title.y = element_blank()),
+  nrow = 1, ncol = 2)
+#
+annotate_figure(
+  NSplot2,
+  bottom = text_grob("Mean monthly flow (cfs)", size = 17, family = "serif")
+)
+#
+#
+#
+```
+
+\newpage
+
+*Flow vs sedimentation rate*
+
+```{r Quad Mean monthly flow sedimentation stations models}
+#
+#
+flow_sed <- Sedi_flow %>% ungroup() %>%
+  dplyr::select(Date, Flow_7day_Sum:Flow_28day_Sum) %>%
+  pivot_longer(names_to = "Station", values_to = "Flow", cols = -c(Date)) %>%
+  mutate(Station = factor(Station, levels = c("Flow_7day_Sum", "Flow_14day_Sum", "Flow_21day_Sum", "Flow_28day_Sum")))
+#
+sed_st <- Sedi_sta %>%
+  ungroup() %>%
+  dplyr::select(RetDate, StationName, RateMean) %>%
+  rename(Date = RetDate, Station = StationName) 
+#
+# 
+#
+cat("\n \n")
+cat("\n \n
+    Initial model results:\n")
+#
+Sedi_res %>% 
+  group_by(other_station) %>% 
+  slice_max(fit_stat) %>%
+  dplyr::select(other_station, flow_station, fit_stat, X.Intercept., logFlow, I.logFlow.2.) %>% 
+  rename("pseudo-R2" = fit_stat) %>%
+  gt()
+# BEST: NC-North, SC-South
+#
+cat("\n")
+models_flow_sedi <- fit_flow_turb_models(flow_data = flow_sed, 
+                                      associated_data = sed_st,
+                                      flow_col = "Flow",
+                                      other_col = "RateMean")
+#
+# UPDATE BELOW
+cat("\n
+    Updated model results:
+    \n")
+#
+extract_model_coefficients(models_flow_sedi$models) %>%
+  group_by(other_station) %>% 
+  arrange(desc(fit_stat)) %>% #slice_max(fit_stat) %>%
+  dplyr::select(other_station, flow_station, fit_stat, `(Intercept)`, logFlow, `I(logFlow^2)`) %>% 
+  rename("pseudo-R2" = fit_stat) %>%
+  gt()
+cat("\n \n \n")
+#
+#
+#
+#
+```
+
+```{r Quad Flow vs sedimentation stations Figure, fig.cap = "**Figure 3A.** Best fitting non-linear relationship between total flow rate (cfs) into Lake Worth Lagoon prior to sample collection and mean monthly sedimentation rate (g/month) at each station. Flow was recorded at the S155 structure by the South Florida Water Management District.", fig.height = 5, fig.width = 8, fig.fullwidth=TRUE}
+#
+Sedi_best <- extract_model_coefficients(models_flow_sedi$models) %>%
+  group_by(other_station) %>% 
+  slice_max(fit_stat) %>% 
+  ungroup() %>%
+  dplyr::select(model_name)
+#
+flow_preds2 <- seq(
+      min(flow_sed$Flow, na.rm = TRUE),
+      max(flow_sed$Flow, na.rm = TRUE),
+      length.out = 200)
+#
+Sedi_plots <- list()
+fit_check_list <- list()
+
+# Model fit 
+for(i in seq_len(nrow(Sedi_best))){
+  # Get model name
+  model_name <- Sedi_best$model_name[i]
+  # Model data
+  df3 <- models_flow_sedi$data_lookup[[model_name]]
+      # Remove invalid observations
+    df3 <- df3 %>%
+      filter(
+        is.finite(Flow),
+        Flow > 0,
+        is.finite(RateMean),
+        RateMean > 0) 
+    
+  # Model fit
+  fit3 <- quantreg::rq(log(RateMean) ~ log(Flow) + I(log(Flow)^2),
+                       tau = 0.95,
+                       data = df3)
+  
+  # Check
+    df_check <- df3 %>%
+      mutate(
+        predicted = as.numeric(
+          exp(predict(fit3, newdata = df3))))
+    # Store diagnostic results
+    fit_check_list[[model_name]] <- df_check %>%
+      summarise(
+        Observations = n(),
+        Mean_observed = mean(RateMean, na.rm = TRUE),
+        Mean_predicted = mean(predicted, na.rm = TRUE),
+        Pct_below_fit = mean(
+          RateMean <= predicted,
+          na.rm = TRUE
+        ) * 100
+      ) %>%
+      mutate(
+        model_name = model_name,
+        Quantile = 0.95
+      )
+    
+  # Model predictions
+   pred_df3 <- data.frame(
+      Flow = flow_preds2) %>%
+      mutate(
+        fitted = exp(
+          predict(fit3,
+                  newdata = data.frame(Flow = Flow))),
+        model_name = model_name) %>%
+      filter(is.finite(fitted), is.finite(Flow))
+   
+   # Fit check summary
+   fit_check_summary <- bind_rows(fit_check_list) %>%
+    dplyr::select(
+      model_name,
+      Observations,
+      Mean_observed,
+      Mean_predicted,
+      Pct_below_fit,
+      Quantile
+    ) %>%
+    arrange(model_name)
+   
+  # Plot axis
+  dfmax_upper <- (ceiling((max(df3$RateMean, na.rm = T)*1.05)*10)/10) 
+  momax_upper <- (ceiling((max(pred_df3$fitted, na.rm = T)*1.05)*10)/10) #quantile(df_station$RateMean, probs = 0.95, na.rm = TRUE) #
+  if(dfmax_upper > momax_upper){max_upper <- dfmax_upper}else{max_upper <- momax_upper}
+  y_breaks <- pretty(c(0, max_upper))
+  y_max <- max(y_breaks)
+  # Model plot
+  Sedi_plots[[model_name]] <- df3 %>%
+    ggplot(aes(x = Flow, y = RateMean)) +
+    geom_point(color = "gray30",
+               size = 3) +
+    geom_line(data = pred_df3,
+              aes(x = Flow, y = fitted),
+              color = "blue",
+              linewidth = 1.4) +
+    ggtitle(sub("155.*", "", model_name)) +
+    scale_x_continuous("Flow (cfs)", expand = c(0, 0), limits = c(0, 6000)) +
+    scale_y_continuous("Sedimentation rate (g/month)", expand = c(0, 0), 
+                       limits = c(0, y_max), breaks = y_breaks) +
+    BaseForm + PlotTitle
+}
+#
+# Checks
+cat("\n Model checks: \n")
+bind_rows(fit_check_list) %>%
+  gt()
+#
+cat("\n \n")
+# Combine plots (2 rows x 3 columns)
+Sedi_plots_combined <- lapply(Sedi_plots, function(p) {
+  p + theme(
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()
+  )
+})
+#
+Sedi_combined <- ggpubr::ggarrange(
+  plotlist = Sedi_plots_combined,
+  nrow = 2, ncol = 3, align = "hv")
+#
+Sedi_combined <- ggpubr::annotate_figure(
+  Sedi_combined,
+  bottom = ggpubr::text_grob("Flow (cfs)", size = 17, family = "serif"),
+  left = ggpubr::text_grob("Sedimentation rate (g/month)", rot = 90, size = 17, family = "serif"))
+#
+Sedi_combined
+#
+#
+#
+#
+```
+
+```{r Quad Flow vs sedimentation all models Figure, fig.cap = "**Figure 3A2.** Non-linear relationship between total flow rate (cfs) into Lake Worth Lagoon prior to sample collection and mean monthly sedimentation rate (g/month) at each station. Flow was recorded at the S155 structure by the South Florida Water Management District.", fig.height = 5, fig.width = 8, fig.fullwidth=TRUE}
+#
+Sedi_sta_coef <- extract_model_coefficients(models_flow_sedi$models) %>%
+  ungroup() %>%
+  dplyr::select(model_name, other_station)
+#
+Sedi_sta_plots <- list()
+fit_check_list <- list()
+
+# Loop through each other_station
+for (station in unique(Sedi_sta_coef$other_station)) {
+  # Get all models for this station
+  station_models <- Sedi_sta_coef %>%
+    filter(other_station == station)
+  
+  pred_list <- list()
+  # Fit each model and generate predictions
+  for (i in seq_len(nrow(station_models))) {
+    # Model name
+    model_name <- station_models$model_name[i]
+    # Model data
+    df3A <- models_flow_sedi$data_lookup[[model_name]]
+    # Remove invalid observations
+    df3A <- df3A %>%
+      filter(
+        is.finite(Flow),
+        Flow > 0,
+        is.finite(RateMean),
+        RateMean > 0) 
+    
+    # Fit quantile regression
+    fit3A <- quantreg::rq(log(RateMean) ~ log(Flow) + I(log(Flow)^2), tau = 0.95, data = df3A)
+    
+    # Check
+    df_check <- df3A %>%
+      mutate(
+        predicted = as.numeric(
+          exp(predict(fit3A, newdata = df3A))))
+    # Store diagnostic results
+    fit_check_list[[model_name]] <- df_check %>%
+      summarise(
+        Observations = n(),
+        Mean_observed = mean(RateMean, na.rm = TRUE),
+        Mean_predicted = mean(predicted, na.rm = TRUE),
+        Pct_below_fit = mean(
+          RateMean <= predicted,
+          na.rm = TRUE
+        ) * 100
+      ) %>%
+      mutate(
+        other_station = station,
+        model_name = model_name,
+        Quantile = 0.95
+      )
+    
+        flow_preds2 <- seq(
+      min(flow_sed$Flow, na.rm = TRUE),
+      max(flow_sed$Flow, na.rm = TRUE),
+      length.out = 200)
+    
+    # Predictions
+    pred_df3A <- data.frame(
+      Flow = flow_preds2) %>%
+      mutate(
+        fitted = exp(
+          predict(fit3A,
+                  newdata = data.frame(Flow = Flow))),
+        model_name = model_name) %>%
+      filter(is.finite(fitted), is.finite(Flow))
+    
+    # Store predictions
+    pred_list[[model_name]] <- pred_df3A
+  }
+  # Combine predictions for all models
+  pred_all <- bind_rows(pred_list) 
+  
+  fit_check_summary <- bind_rows(fit_check_list) %>%
+    dplyr::select(
+      other_station,
+      model_name,
+      Observations,
+      Mean_observed,
+      Mean_predicted,
+      Pct_below_fit,
+      Quantile
+    ) %>%
+    arrange(other_station, model_name)
+  
+  # Plot data
+  df_station <- bind_rows(
+    lapply(station_models$model_name, function(model_name) {
+      models_flow_sedi$data_lookup[[model_name]]
+    })) %>%
+    distinct()
+  
+  # Plot axis
+  dfmax_upper <- (ceiling((max(df_station$RateMean, na.rm = T)*1.05)*10)/10) #quantile(df_station$RateMean, probs = 0.95, na.rm = TRUE) #
+  momax_upper <- (ceiling((max(pred_all$fitted, na.rm = T)*1.05)*10)/10) #quantile(df_station$RateMean, probs = 0.95, na.rm = TRUE) #
+  if(dfmax_upper > momax_upper){max_upper <- dfmax_upper}else{max_upper <- momax_upper}
+  y_breaks <- pretty(c(0, max_upper))
+  y_max <- max(y_breaks)
+  
+  # Model plot
+  Sedi_sta_plots[[as.character(station)]] <- df_station %>%
+    ggplot(aes(x = Flow, y = RateMean)) +
+    geom_point(color = "gray30",
+               size = 3) +
+    geom_line(data = pred_all,
+              aes(x = Flow, y = fitted,
+                  color = sub(".*_Flow", "", model_name), group = sub(".*_Flow", "", model_name)),
+              linewidth = 1.4)+
+    ggtitle(station) +
+    scale_color_discrete(breaks = c("7daySum", "14daySum", "21daySum", "28daySum"))+
+    scale_x_continuous("Flow (cfs)", expand = c(0, 0), limits = c(0, 6000), breaks = seq(0, 6000, 2000)) +
+    scale_y_continuous("Sedimentation rate (g/month)", expand = c(0, 0), 
+                       limits = c(0, y_max), breaks = y_breaks) +
+    labs(color = "Model:") +
+    BaseForm + PlotTitle
+}
+#
+# Checks
+cat("\n Model checks: \n")
+fit_check_summary %>%
+  gt()
+cat("\n \n")
+
+# Combine plots (2 rows x 3 columns)
+Sedi_sta_plots_combined <- lapply(Sedi_sta_plots, function(p) {
+  p + theme(
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()
+  )
+})
+#
+Sedi_sta_combined <- ggpubr::ggarrange(
+  plotlist = Sedi_sta_plots_combined,
+  common.legend = TRUE,
+  nrow = 2, ncol = 3, align = "hv")
+#
+Sedi_sta_combined <- ggpubr::annotate_figure(
+  Sedi_sta_combined,
+  bottom = ggpubr::text_grob("Flow (cfs)", size = 17, family = "serif"),
+  left = ggpubr::text_grob("Sedimentation rate (g/month)", rot = 90, size = 17, family = "serif"))
+#
+Sedi_sta_combined
+#
+#
+#
+#
+```
+
+```{r Quad Mean monthly flow sedimentation models}
+#
+#
+sed_pos <- Sedi_pos %>%
+  ungroup() %>%
+  dplyr::select(RetDate, Section, RateMean) %>%
+  rename(Date = RetDate, Station = Section) 
+#
+# 
+#
+cat("\n \n")
+cat("\n \n
+    Initial model results: \n")
+#
+Sedi_pos_res %>% 
+  group_by(other_station) %>% 
+  slice_max(fit_stat) %>%
+  dplyr::select(other_station, flow_station, fit_stat, X.Intercept., logFlow, I.logFlow.2.) %>% 
+  rename("pseudo-R2" = fit_stat) %>%
+  gt()
+# BEST: NC-North, SC-South
+#
+models_flow_sedi_pos <- fit_flow_turb_models(flow_data = flow_sed, 
+                                      associated_data = sed_pos,
+                                      flow_col = "Flow",
+                                      other_col = "RateMean")
+#
+# UPDATE BELOW
+cat("\n
+    Updated model results:
+    \n")
+#
+extract_model_coefficients(models_flow_sedi_pos$models) %>%
+  group_by(other_station) %>% 
+  arrange(desc(fit_stat)) %>% #slice_max(fit_stat) %>%
+  dplyr::select(other_station, flow_station, fit_stat, `(Intercept)`, logFlow, `I(logFlow^2)`) %>% 
+  rename("pseudo-R2" = fit_stat) %>%
+  gt()
+#
+cat("\n \n")
+#
+#
+#
+#
+```
+
+```{r Quad Flow vs sedimentation Figure, fig.cap = "**Figure 3B.** Non-linear relationship between rolling total flow rate (cfs) into Lake Worth Lagoon and mean monthly sedimentation rate (g/month) at stations north and south of the S155 structure. Flow was recorded at the S155 structure by the South Florida Water Management District.", fig.height = 5, fig.width = 8, fig.fullwidth=TRUE}
+#
+Sedi_pos_coef <- extract_model_coefficients(models_flow_sedi_pos$models) %>%
+  ungroup() %>%
+  dplyr::select(model_name, other_station)
+#
+Sedi_pos_plots <- list()
+fit_check_list_pos <- list()
+
+# Loop through each other_station
+for (station in unique(Sedi_pos_coef$other_station)) {
+  # Get all models for this station
+  station_models <- Sedi_pos_coef %>%
+    filter(other_station == station)
+  
+  pred_list <- list()
+  # Fit each model and generate predictions
+  for (i in seq_len(nrow(station_models))) {
+    # Model name
+    model_name <- station_models$model_name[i]
+    # Model data
+    df3B <- models_flow_sedi_pos$data_lookup[[model_name]]
+    # Remove invalid observations
+    df3B <- df3B %>%
+      filter(
+        is.finite(Flow),
+        Flow > 0,
+        is.finite(RateMean),
+        RateMean > 0) 
+    # Check
+    df_check <- df3B %>%
+      mutate(
+        predicted = as.numeric(
+          exp(predict(fit3, newdata = df3B))))
+    # Store diagnostic results
+    fit_check_list_pos[[model_name]] <- df_check %>%
+      summarise(
+        Observations = n(),
+        Mean_observed = mean(RateMean, na.rm = TRUE),
+        Mean_predicted = mean(predicted, na.rm = TRUE),
+        Pct_below_fit = mean(
+          RateMean <= predicted,
+          na.rm = TRUE
+        ) * 100
+      ) %>%
+      mutate(
+        other_station = station,
+        model_name = model_name,
+        Quantile = 0.95
+      )
+    
+    # Fit quantile regression
+    fit3 <- quantreg::rq(log(RateMean) ~ log(Flow) + I(log(Flow)^2), tau = 0.95, data = df3B)
+    
+    flow_preds2 <- seq(
+      min(flow_sed$Flow, na.rm = TRUE),
+      max(flow_sed$Flow, na.rm = TRUE),
+      length.out = 200)
+    
+    # Predictions
+    pred_df3B <- data.frame(
+      Flow = flow_preds2) %>%
+      mutate(
+        fitted = exp(
+          predict(fit3,
+                  newdata = data.frame(Flow = Flow))),
+        model_name = model_name) %>%
+      filter(is.finite(fitted), is.finite(Flow))
+    
+    # Store predictions
+    pred_list[[model_name]] <- pred_df3B
+  }
+  # Combine predictions for all models
+  pred_all <- bind_rows(pred_list)
+  
+  fit_check_summary_pos <- bind_rows(fit_check_list_pos) %>%
+    dplyr::select(
+      other_station,
+      model_name,
+      Observations,
+      Mean_observed,
+      Mean_predicted,
+      Pct_below_fit,
+      Quantile
+    ) %>%
+    arrange(other_station, model_name)
+  
+  # Plot data
+  df_station <- bind_rows(
+    lapply(station_models$model_name, function(model_name) {
+      models_flow_sedi_pos$data_lookup[[model_name]]
+      })) %>%
+    distinct()
+  
+ # Plot axis
+  dfmax_upper <- (ceiling((max(df_station$RateMean, na.rm = T)*1.05)*10)/10) #quantile(df_station$RateMean, probs = 0.95, na.rm = TRUE) #
+    momax_upper <- (ceiling((max(pred_df3B$fitted, na.rm = T)*1.05)*10)/10) #quantile(df_station$RateMean, probs = 0.95, na.rm = TRUE) #
+  if(dfmax_upper > momax_upper){max_upper <- dfmax_upper}else{max_upper <- momax_upper}
+  y_breaks <- pretty(c(0, max_upper))
+  y_max <- max(y_breaks)
+  
+  # Model plot
+  Sedi_pos_plots[[as.character(station)]] <- df_station %>%
+    ggplot(aes(x = Flow, y = RateMean)) +
+    geom_point(color = "gray30",
+               size = 3) +
+    geom_line(data = pred_all,
+              aes(x = Flow, y = fitted,
+                  color =  sub(".*_Flow", "", model_name), group = sub(".*_Flow", "", model_name)),
+              linewidth = 1.4)+
+    ggtitle(ifelse(as.character(station) == "NC", "North", "South")) +
+    scale_color_discrete(breaks = c("7daySum", "14daySum", "21daySum", "28daySum"))+
+    scale_x_continuous("Flow (cfs)", expand = c(0, 0), limits = c(0, 6000), breaks = seq(0, 6000, 2000)) +
+    scale_y_continuous("Sedimentation rate (g/month)", expand = c(0, 0), 
+                       limits = c(0, y_max), breaks = y_breaks) +
+    labs(color = "Model:") +
+    BaseForm + PlotTitle
+}
+#
+# Checks
+cat("\n Model checks: \n")
+fit_check_summary_pos %>%
+  gt()
+cat("\n \n")
+#
+# Combine plots (2 rows x 3 columns)
+Sedi_pos_plots_combined <- lapply(Sedi_pos_plots, function(p) {
+  p + theme(
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()
+  )
+})
+#
+Sedi_pos_combined <- ggpubr::ggarrange(
+  plotlist = Sedi_pos_plots_combined,
+  common.legend = TRUE,
+  nrow = 1, ncol = 2, align = "hv")
+#
+Sedi_pos_combined <- ggpubr::annotate_figure(
+  Sedi_pos_combined,
+  bottom = ggpubr::text_grob("Flow (cfs)", size = 17, family = "serif"),
+  left = ggpubr::text_grob("Sedimentation rate (g/month)", rot = 90, size = 17, family = "serif"))
+#
+Sedi_pos_combined
+#
+#
+#
+#
+```
+
+```{r Quad Flow vs sedimentation (individual plots) Figure, fig.cap = "**Figure 3C.** Non-linear relationship between rolling total flow rate (cfs) into Lake Worth Lagoon and mean monthly sedimentation rate (g/month) at stations north and south of the S155 structure. Flow was recorded at the S155 structure by the South Florida Water Management District.", fig.height = 5, fig.width = 8, fig.fullwidth=TRUE}
+#
+Sedi_pos_all_plots <- list()
+# Model fit 
+for (model_name in names(models_flow_sedi_pos$models)){
+  # Model data
+  df3C <- models_flow_sedi_pos$data_lookup[[model_name]]
+  df3C <- df3C %>%
+      filter(
+        is.finite(Flow),
+        Flow > 0,
+        is.finite(RateMean),
+        RateMean > 0) 
+  # Model fit
+  fit3 <- quantreg::rq(log(RateMean) ~ log(Flow) + I(log(Flow)^2),
+                       tau = 0.95,
+                       data = df3C)
+  # Model predictions
+  pred_df3C <- data.frame(
+      Flow = flow_preds2) %>%
+      mutate(fitted = exp(
+          predict(fit3,
+                  newdata = data.frame(Flow = Flow)))) %>%
+      filter(is.finite(fitted), is.finite(Flow))
+  # Plot axis
+  dfmax_upper <- (ceiling((max(df3C$RateMean, na.rm = T)*1.05)*10)/10) 
+  momax_upper <- (ceiling((max(pred_df3C$fitted, na.rm = T)*1.05)*10)/10) #quantile(df_station$RateMean, probs = 0.95, na.rm = TRUE) #
+  if(dfmax_upper > momax_upper){max_upper <- dfmax_upper}else{max_upper <- momax_upper}
+  y_breaks <- pretty(c(0, max_upper))
+  y_max <- max(y_breaks)
+  # Model plot
+  Sedi_pos_all_plots[[model_name]] <- df3C %>%
+    ggplot(aes(x = Flow, y = RateMean)) +
+    geom_point(color = "gray30",
+               size = 3) +
+    geom_line(data = pred_df3C,
+              aes(x = Flow, y = fitted),
+              color = "blue",
+              linewidth = 1.4) +
+    ggtitle(model_name) +
+    scale_x_continuous("Flow (cfs)", expand = c(0, 0), limits = c(0, 6000), breaks = seq(0, 6000, 2000)) +
+    scale_y_continuous("Sedimentation rate (g/month)", expand = c(0, 0), 
+                       limits = c(0, y_max), breaks = y_breaks) +
+    BaseForm + PlotTitle
+}
+#
+# Combine plots (2 rows x 3 columns)
+Sedi_pos_all_plots_combined <- lapply(Sedi_pos_all_plots, function(p) {
+  p + theme(
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()
+  )
+})
+#
+Sedi_pos_all_combined <- ggpubr::ggarrange(
+  plotlist = Sedi_pos_all_plots_combined,
+  align = "hv")
+#
+Sedi_pos_all_combined <- ggpubr::annotate_figure(
+  Sedi_pos_all_combined,
+  bottom = ggpubr::text_grob("Flow (cfs)", size = 17, family = "serif"),
+  left = ggpubr::text_grob("Sedimentation rate (g/month)", rot = 90, size = 17, family = "serif"))
+#
+Sedi_pos_all_combined
+#
+#
+#
+#
+```
+
+\newpage
+
+*Flow vs organic weight*
+
+```{r Quad Mean monthly flow organic weight stations models}
+#
+#
+orw_st <- Sedi_sta %>%
+  ungroup() %>%
+  dplyr::select(RetDate, StationName, OrgWtMean) %>%
+  rename(Date = RetDate, Station = StationName) 
+#
+# 
+#
+cat("\n \n")
+cat("\n \n
+    Initial model results: \n")
+#
+OrgWT_res %>% 
+  group_by(other_station) %>% 
+  slice_max(fit_stat) %>%
+  dplyr::select(other_station, flow_station, fit_stat, X.Intercept., logFlow, I.logFlow.2.) %>% 
+  rename("pseudo-R2" = fit_stat) %>%
+  gt()
+# BEST: NC-North, SC-South
+#
+models_flow_orgw <- fit_flow_turb_models(flow_data = flow_sed, 
+                                      associated_data = orw_st,
+                                      flow_col = "Flow",
+                                      other_col = "OrgWtMean")
+#
+# UPDATE BELOW
+cat("\n
+    Updated model results:
+    \n")
+#
+extract_model_coefficients(models_flow_orgw$models) %>%
+  group_by(other_station) %>% 
+  arrange(desc(fit_stat)) %>% #slice_max(fit_stat) %>%
+  dplyr::select(other_station, flow_station, fit_stat, `(Intercept)`, logFlow, `I(logFlow^2)`) %>% 
+  rename("pseudo-R2" = fit_stat) %>%
+  gt()
+cat("\n \n")
+#
+#
+cat("\n \n")
+#
+#
+#
+```
+
+```{r Quad Flow vs organic weight Figure, fig.cap = "**Figure 4A.** Best fitting non-linear relationship between rolling total flow rate (cfs) into Lake Worth Lagoon and mean monthly organic weight (g) at each station. Flow was recorded at the S155 structure by the South Florida Water Management District.", fig.height = 5, fig.width = 8, fig.fullwidth=TRUE}
+#
+OrgW_best <- extract_model_coefficients(models_flow_orgw$models) %>%
+  group_by(other_station) %>% 
+  slice_max(fit_stat) %>% 
+  ungroup() %>%
+  dplyr::select(model_name)
+#
+flow_preds2 <- seq(
+  min(flow_sed$Flow, na.rm = TRUE),
+  max(flow_sed$Flow, na.rm = TRUE),
+  length.out = 200)
+#
+OrgW_plots <- list()
+OW_fit_check_list <- list()
+
+# Model fit 
+for(i in seq_len(nrow(OrgW_best))){
+  # Get model name
+  model_name <- OrgW_best$model_name[i]
+  # Model data
+  df4A <- models_flow_orgw$data_lookup[[model_name]]
+      # Remove invalid observations
+    df4A <- df4A %>%
+      filter(
+        is.finite(Flow),
+        Flow > 0,
+        is.finite(OrgWtMean),
+        OrgWtMean > 0) 
+    
+  # Model fit
+  fit4 <- quantreg::rq(log(OrgWtMean) ~ log(Flow) + I(log(Flow)^2),
+                       tau = 0.95,
+                       data = df4A)
+  
+  # Check
+    df4A_check <- df4A %>%
+      mutate(
+        predicted = as.numeric(
+          exp(predict(fit4, newdata = df4A))))
+    # Store diagnostic results
+    OW_fit_check_list[[model_name]] <- df4A_check %>%
+      summarise(
+        Observations = n(),
+        Mean_observed = mean(OrgWtMean, na.rm = TRUE),
+        Mean_predicted = mean(predicted, na.rm = TRUE),
+        Pct_below_fit = mean(
+          OrgWtMean <= predicted,
+          na.rm = TRUE
+        ) * 100
+      ) %>%
+      mutate(
+        other_station = station,
+        model_name = model_name,
+        Quantile = 0.95
+      )
+    
+  # Model predictions
+   pred_df4A <- data.frame(
+      Flow = flow_preds2) %>%
+      mutate(
+        fitted = exp(
+          predict(fit4,
+                  newdata = data.frame(Flow = Flow))),
+        model_name = model_name) %>%
+      filter(is.finite(fitted), is.finite(Flow))
+  # Plot axis
+  dfmax_upper <- (ceiling((max(df4A$OrgWtMean, na.rm = T)*1.05)*10)/10) 
+  momax_upper <- (ceiling((max(pred_df4A$fitted, na.rm = T)*1.05)*10)/10) #quantile(df_station$RateMean, probs = 0.95, na.rm = TRUE) #
+  if(dfmax_upper > momax_upper){max_upper <- dfmax_upper}else{max_upper <- momax_upper}
+  y_breaks <- pretty(c(0, max_upper))
+  y_max <- max(y_breaks)
+  # Model plot
+  OrgW_plots[[model_name]] <- df4A %>%
+    ggplot(aes(x = Flow, y = OrgWtMean)) +
+    geom_point(color = "gray30",
+               size = 3) +
+    geom_line(data = pred_df4A,
+              aes(x = Flow, y = fitted),
+              color = "blue",
+              linewidth = 1.4) +
+    ggtitle(model_name) +
+    scale_x_continuous("Flow (cfs)", expand = c(0, 0), limits = c(0, 6000), breaks = seq(0, 6000, 2000)) +
+    scale_y_continuous("Organic weight (g)", expand = c(0, 0), 
+                       limits = c(0, y_max), breaks = y_breaks) +
+    BaseForm + PlotTitle
+}
+#
+# Checks
+cat("\n Model checks: \n")
+bind_rows(OW_fit_check_list) %>%
+  gt()
+cat("\n \n")
+#
+# Combine plots (2 rows x 3 columns)
+OrgW_plots_combined <- lapply(OrgW_plots, function(p) {
+  p + theme(
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()
+  )
+})
+#
+OrgW_combined <- ggpubr::ggarrange(
+  plotlist = OrgW_plots_combined,
+  nrow = 2, ncol = 3, align = "hv")
+#
+OrgW_combined <- ggpubr::annotate_figure(
+  OrgW_combined,
+  bottom = ggpubr::text_grob("Flow (cfs)", size = 17, family = "serif"),
+  left = ggpubr::text_grob("Organic weight (g)", rot = 90, size = 17, family = "serif"))
+#
+OrgW_combined
+#
+#
+#
+#
+```
+
+```{r Quad Flow vs organic weight all models Figure, fig.cap = "**Figure 4A2.** Non-linear relationship between total flow rate (cfs) into Lake Worth Lagoon prior to sample collection and mean monthly organic weight (g) at each station. Flow was recorded at the S155 structure by the South Florida Water Management District.", fig.height = 5, fig.width = 8, fig.fullwidth=TRUE}
+#
+Orgw_sta_coef <- extract_model_coefficients(models_flow_orgw$models) %>%
+  ungroup() %>%
+  dplyr::select(model_name, other_station)
+#
+Orgw_sta_plots <- list()
+fit_check_list <- list()
+
+# Loop through each other_station
+for (station in unique(Orgw_sta_coef$other_station)) {
+  # Get all models for this station
+  station_models <- Orgw_sta_coef %>%
+    filter(other_station == station)
+  
+  pred_list <- list()
+  # Fit each model and generate predictions
+  for (i in seq_len(nrow(station_models))) {
+    # Model name
+    model_name <- station_models$model_name[i]
+    # Model data
+    df4A <- models_flow_orgw$data_lookup[[model_name]]
+    # Remove invalid observations
+    df4A <- df4A %>%
+      filter(
+        is.finite(Flow),
+        Flow > 0,
+        is.finite(OrgWtMean),
+        OrgWtMean > 0) 
+    
+    # Fit quantile regression
+    fit4A <- quantreg::rq(log(OrgWtMean) ~ log(Flow) + I(log(Flow)^2), tau = 0.95, data = df4A)
+    
+    # Check
+    df_check <- df4A %>%
+      mutate(
+        predicted = as.numeric(
+          exp(predict(fit4A, newdata = df4A))))
+    # Store diagnostic results
+    fit_check_list[[model_name]] <- df_check %>%
+      summarise(
+        Observations = n(),
+        Mean_observed = mean(OrgWtMean, na.rm = TRUE),
+        Mean_predicted = mean(predicted, na.rm = TRUE),
+        Pct_below_fit = mean(
+          OrgWtMean <= predicted,
+          na.rm = TRUE
+        ) * 100
+      ) %>%
+      mutate(
+        other_station = station,
+        model_name = model_name,
+        Quantile = 0.95
+      )
+    
+    flow_preds2 <- seq(
+      min(flow_sed$Flow, na.rm = TRUE),
+      max(flow_sed$Flow, na.rm = TRUE),
+      length.out = 200)
+    
+    # Predictions
+    pred_df4A <- data.frame(
+      Flow = flow_preds2) %>%
+      mutate(
+        fitted = exp(
+          predict(fit4A,
+                  newdata = data.frame(Flow = Flow))),
+        model_name = model_name) %>%
+      filter(is.finite(fitted), is.finite(Flow))
+    
+    # Store predictions
+    pred_list[[model_name]] <- pred_df4A
+  }
+  # Combine predictions for all models
+  pred_all <- bind_rows(pred_list) 
+  
+  fit_check_summary <- bind_rows(fit_check_list) %>%
+    dplyr::select(
+      other_station,
+      model_name,
+      Observations,
+      Mean_observed,
+      Mean_predicted,
+      Pct_below_fit,
+      Quantile
+    ) %>%
+    arrange(other_station, model_name)
+  
+  # Plot data
+  df_station <- bind_rows(
+    lapply(station_models$model_name, function(model_name) {
+      models_flow_orgw$data_lookup[[model_name]]
+    })) %>%
+    distinct()
+  
+  # Plot axis
+  dfmax_upper <- (ceiling((max(df_station$OrgWtMean, na.rm = T)*1.05)*10)/10) #quantile(df_station$RateMean, probs = 0.95, na.rm = TRUE) #
+  momax_upper <- (ceiling((max(pred_df4A$fitted, na.rm = T)*1.05)*10)/10) #quantile(df_station$RateMean, probs = 0.95, na.rm = TRUE) #
+  if(dfmax_upper > momax_upper){max_upper <- dfmax_upper}else{max_upper <- momax_upper}
+  y_breaks <- pretty(c(0, max_upper))
+  y_max <- max(y_breaks)
+  
+  # Model plot
+  Orgw_sta_plots[[as.character(station)]] <- df_station %>%
+    ggplot(aes(x = Flow, y = OrgWtMean)) +
+    geom_point(color = "gray30",
+               size = 3) +
+    geom_line(data = pred_all,
+              aes(x = Flow, y = fitted,
+                  color = sub(".*_Flow", "", model_name), group = sub(".*_Flow", "", model_name)),
+              linewidth = 1.4)+
+    ggtitle(station) +
+    scale_color_discrete(breaks = c("7daySum", "14daySum", "21daySum", "28daySum"))+
+    scale_x_continuous("Flow (cfs)", expand = c(0, 0), limits = c(0, 6000), breaks = seq(0, 6000, 2000)) +
+    scale_y_continuous("Organic weight (g)", expand = c(0, 0), 
+                       limits = c(0, y_max), breaks = y_breaks) +
+    labs(color = "Model:") +
+    BaseForm + PlotTitle
+}
+#
+# Checks
+cat("\n Model checks: \n")
+fit_check_summary %>%
+  gt()
+cat("\n \n")
+
+# Combine plots (2 rows x 3 columns)
+Orgw_sta_plots_combined <- lapply(Orgw_sta_plots, function(p) {
+  p + theme(
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()
+  )
+})
+#
+Orgw_sta_combined <- ggpubr::ggarrange(
+  plotlist = Orgw_sta_plots_combined,
+  common.legend = TRUE,
+  nrow = 2, ncol = 3, align = "hv")
+#
+Orgw_sta_combined <- ggpubr::annotate_figure(
+  Orgw_sta_combined,
+  bottom = ggpubr::text_grob("Flow (cfs)", size = 17, family = "serif"),
+  left = ggpubr::text_grob("Organic weight (g)", rot = 90, size = 17, family = "serif"))
+#
+Orgw_sta_combined
+#
+#
+#
+#
+```
+
+```{r Quad Mean monthly flow organic weight NS models}
+#
+#
+orgw_pos <- Sedi_pos %>%
+  ungroup() %>%
+  dplyr::select(RetDate, Section, OrgWtMean) %>%
+  rename(Date = RetDate, Station = Section) 
+#
+# 
+#
+cat("\n \n")
+cat("\n \n
+    Initial model results:\n")
+#
+OrgW_pos_res %>% 
+  group_by(other_station) %>% 
+  slice_max(fit_stat) %>%
+  dplyr::select(other_station, flow_station, fit_stat, X.Intercept., logFlow, I.logFlow.2.) %>% 
+  rename("pseudo-R2" = fit_stat) %>%
+  gt()
+# BEST: NC-North, SC-South
+#
+models_flow_orgw_pos <- fit_flow_turb_models(flow_data = flow_sed, 
+                                      associated_data = orgw_pos,
+                                      flow_col = "Flow",
+                                      other_col = "OrgWtMean")
+#
+# UPDATE BELOW
+cat("\n
+    Updated model results:
+    \n")
+#
+extract_model_coefficients(models_flow_orgw_pos$models) %>%
+  group_by(other_station) %>% 
+  arrange(desc(fit_stat)) %>% #slice_max(fit_stat) %>%
+  dplyr::select(other_station, flow_station, fit_stat, `(Intercept)`, logFlow, `I(logFlow^2)`) %>% 
+  rename("pseudo-R2" = fit_stat) %>%
+  gt()
+#
+cat("\n \n")
+#
+#
+#
+#
+```
+
+```{r Quad Flow vs organic weight NS Figure, fig.cap = "**Figure 4B.** Non-linear relationship between rolling total flow rate (cfs) into Lake Worth Lagoon and mean monthly organic weight (g) at stations north and south of the S155 structure. Flow was recorded at the S155 structure by the South Florida Water Management District.", fig.height = 5, fig.width = 8, fig.fullwidth=TRUE}
+#
+OrgW_pos <- extract_model_coefficients(models_flow_orgw_pos$models) %>%
+  ungroup() %>%
+  dplyr::select(model_name, other_station)
+#
+OrgW_pos_plots <- list()
+fit_check_list_pos <- list()
+
+# Loop through each other_station
+for (station in unique(OrgW_pos$other_station)) {
+  # Get all models for this station
+  station_models <- OrgW_pos %>%
+    filter(other_station == station)
+  
+  pred_list <- list()
+  # Fit each model and generate predictions
+  for (i in seq_len(nrow(station_models))) {
+    # Model name
+    model_name <- station_models$model_name[i]
+    # Model data
+    df4B <- models_flow_orgw_pos$data_lookup[[model_name]]
+    # Remove invalid observations
+    df4B <- df4B %>%
+      filter(
+        is.finite(Flow),
+        Flow > 0,
+        is.finite(OrgWtMean),
+        OrgWtMean > 0) 
+    # Check
+    df_check <- df4B %>%
+      mutate(
+        predicted = as.numeric(
+          exp(predict(fit4, newdata = df4B))))
+    
+    # Fit quantile regression
+    fit4 <- quantreg::rq(log(OrgWtMean) ~ log(Flow) + I(log(Flow)^2), tau = 0.95, data = df4B)# Store diagnostic results
+    
+    fit_check_list_pos[[model_name]] <- df_check %>%
+      summarise(
+        Observations = n(),
+        Mean_observed = mean(OrgWtMean, na.rm = TRUE),
+        Mean_predicted = mean(predicted, na.rm = TRUE),
+        Pct_below_fit = mean(
+          OrgWtMean <= predicted,
+          na.rm = TRUE
+        ) * 100
+      ) %>%
+      mutate(
+        other_station = station,
+        model_name = model_name,
+        Quantile = 0.95
+      )
+    
+    flow_preds2 <- seq(
+      min(flow_sed$Flow, na.rm = TRUE),
+      max(flow_sed$Flow, na.rm = TRUE),
+      length.out = 200)
+    
+    # Predictions
+    pred_df4B <- data.frame(
+      Flow = flow_preds2) %>%
+      mutate(
+        fitted = exp(
+          predict(fit4,
+                  newdata = data.frame(Flow = Flow))),
+        model_name = model_name) %>%
+      filter(is.finite(fitted), is.finite(Flow))
+    
+    # Store predictions
+    pred_list[[model_name]] <- pred_df4B
+  }
+  # Combine predictions for all models
+  pred_all <- bind_rows(pred_list)
+  
+  fit_check_summary_pos <- bind_rows(fit_check_list_pos) %>%
+    dplyr::select(
+      other_station,
+      model_name,
+      Observations,
+      Mean_observed,
+      Mean_predicted,
+      Pct_below_fit,
+      Quantile
+    ) %>%
+    arrange(other_station, model_name)
+  
+  # Plot data
+  df_station <- bind_rows(
+    lapply(station_models$model_name, function(model_name) {
+      models_flow_orgw_pos$data_lookup[[model_name]]
+      })) %>%
+    distinct()
+  
+ # Plot axis
+  dfmax_upper <- (ceiling((max(df_station$OrgWtMean, na.rm = T)*1.05)*10)/10) #quantile(df_station$RateMean, probs = 0.95, na.rm = TRUE) #
+  momax_upper <- (ceiling((max(pred_df4B$fitted, na.rm = T)*1.05)*10)/10) #quantile(df_station$RateMean, probs = 0.95, na.rm = TRUE) #
+  if(dfmax_upper > momax_upper){max_upper <- dfmax_upper}else{max_upper <- momax_upper}
+  y_breaks <- pretty(c(0, max_upper))
+  y_max <- max(y_breaks)
+  
+  # Model plot
+  OrgW_pos_plots[[as.character(station)]] <- df_station %>%
+    ggplot(aes(x = Flow, y = OrgWtMean)) +
+    geom_point(color = "gray30",
+               size = 3) +
+    geom_line(data = pred_all,
+              aes(x = Flow, y = fitted,
+                  color = sub(".*_Flow", "", model_name), group = sub(".*_Flow", "", model_name)),
+              linewidth = 1.4)+
+    ggtitle(ifelse(as.character(station) == "NC", "North", "South")) +
+    scale_color_discrete(breaks = c("7daySum", "14daySum", "21daySum", "28daySum"))+
+    scale_x_continuous("Flow (cfs)", expand = c(0, 0), limits = c(0, 6000), breaks = seq(0, 6000, 2000)) +
+    scale_y_continuous("Organic weight (g)", expand = c(0, 0), 
+                       limits = c(0, y_max), breaks = y_breaks) +
+    labs(color = "Model:") +
+    BaseForm + PlotTitle
+}
+#
+# Checks
+cat("\n Model checks: \n")
+fit_check_summary_pos %>%
+  gt()
+cat("\n \n")
+#
+# Combine plots (2 rows x 3 columns)
+OrgW_pos_plots_combined <- lapply(OrgW_pos_plots, function(p) {
+  p + theme(
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()
+  )
+})
+#
+OrgW_pos_combined <- ggpubr::ggarrange(
+  plotlist = OrgW_pos_plots_combined,
+  common.legend = TRUE,
+  nrow = 1, ncol = 2, align = "hv")
+#
+OrgW_pos_combined <- ggpubr::annotate_figure(
+  OrgW_pos_combined,
+  bottom = ggpubr::text_grob("Flow (cfs)", size = 17, family = "serif"),
+  left = ggpubr::text_grob("Organic weight (g)", rot = 90, size = 17, family = "serif"))
+#
+OrgW_pos_combined
+#
+#
+#
+#
+```
+
+```{r Quad Flow vs organic weight (individual plots) Figure, fig.cap = "**Figure 4C.** Non-linear relationship between rolling total flow rate (cfs) into Lake Worth Lagoon and mean monthly organic weight (g) at stations north and south of the S155 structure. Flow was recorded at the S155 structure by the South Florida Water Management District.", fig.height = 5, fig.width = 8, fig.fullwidth=TRUE}
+#
+OrgW_pos_all_plots <- list()
+# Model fit 
+for (model_name in names(models_flow_orgw_pos$models)){
+  # Model data
+  df4C <- models_flow_orgw_pos$data_lookup[[model_name]]
+  df4C <- df4C %>%
+      filter(
+        is.finite(Flow),
+        Flow > 0,
+        is.finite(OrgWtMean),
+        OrgWtMean > 0) 
+  # Model fit
+  fit4 <- quantreg::rq(log(OrgWtMean) ~ log(Flow) + I(log(Flow)^2),
+                       tau = 0.95,
+                       data = df4C)
+  # Model predictions
+  pred_df4C <- data.frame(
+      Flow = flow_preds2) %>%
+      mutate(fitted = exp(
+          predict(fit4,
+                  newdata = data.frame(Flow = Flow)))) %>%
+      filter(is.finite(fitted), is.finite(Flow))
+  # Plot axis
+  dfmax_upper <- (ceiling((max(df4C$OrgWtMean, na.rm = T)*1.05)*10)/10) 
+  momax_upper <- (ceiling((max(pred_df4C$fitted, na.rm = T)*1.05)*10)/10) #quantile(df_station$RateMean, probs = 0.95, na.rm = TRUE) #
+  if(dfmax_upper > momax_upper){max_upper <- dfmax_upper}else{max_upper <- momax_upper}
+  y_breaks <- pretty(c(0, max_upper))
+  y_max <- max(y_breaks)
+  # Model plot
+  OrgW_pos_all_plots[[model_name]] <- df4C %>%
+    ggplot(aes(x = Flow, y = OrgWtMean)) +
+    geom_point(color = "gray30",
+               size = 3) +
+    geom_line(data = pred_df4C,
+              aes(x = Flow, y = fitted),
+              color = "blue",
+              linewidth = 1.4) +
+    ggtitle(model_name) +
+    scale_x_continuous("Flow (cfs)", expand = c(0, 0), limits = c(0, 6000), breaks = seq(0, 6000, 2000)) +
+    scale_y_continuous("Organic weight (g)", expand = c(0, 0), 
+                       limits = c(0, y_max), breaks = y_breaks) +
+    BaseForm + PlotTitle
+}
+#
+# Combine plots (2 rows x 3 columns)
+OrgW_pos_all_plots_combined <- lapply(OrgW_pos_all_plots, function(p) {
+  p + theme(
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()
+  )
+})
+#
+OrgW_pos_all_combined <- ggpubr::ggarrange(
+  plotlist = OrgW_pos_all_plots_combined,
+  align = "hv")
+#
+OrgW_pos_all_combined <- ggpubr::annotate_figure(
+  OrgW_pos_all_combined,
+  bottom = ggpubr::text_grob("Flow (cfs)", size = 17, family = "serif"),
+  left = ggpubr::text_grob("Organic weight (g)", rot = 90, size = 17, family = "serif"))
+#
+OrgW_pos_all_combined
+#
+#
+#
+#
+```
+
+\newpage
+
+*Flow vs percent organic content*
+
+```{r Quad Mean monthly flow percent organic stations models}
+#
+#
+orp_st <- Sedi_sta %>%
+  ungroup() %>%
+  dplyr::select(RetDate, StationName, PctOrganicMean) %>%
+  rename(Date = RetDate, Station = StationName) 
+#
+# 
+#
+cat("\n \n")
+cat("\n \n
+    Initial model results:\n")
+#
+OrgPT_res %>% 
+  group_by(other_station) %>% 
+  slice_max(fit_stat) %>%
+  dplyr::select(other_station, flow_station, fit_stat, X.Intercept., logFlow, I.logFlow.2.) %>% 
+  rename("pseudo-R2" = fit_stat) %>%
+  gt()
+# BEST: NC-North, SC-South
+#
+models_flow_orgp <- fit_flow_turb_models(flow_data = flow_sed, 
+                                      associated_data = orp_st,
+                                      flow_col = "Flow",
+                                      other_col = "PctOrganicMean")
+#
+# UPDATE BELOW
+cat("\n
+    Updated model results:
+    \n")
+#
+extract_model_coefficients(models_flow_orgp$models) %>%
+  group_by(other_station) %>% 
+  arrange(desc(fit_stat)) %>% #slice_max(fit_stat) %>%
+  dplyr::select(other_station, flow_station, fit_stat, `(Intercept)`, logFlow, `I(logFlow^2)`) %>% 
+  rename("pseudo-R2" = fit_stat) %>%
+  gt()
+cat("\n \n")
+#
+#
+#
+#
+#
+```
+
+```{r Quad Flow vs percent organic Figure, fig.cap = "**Figure 5A.** Best fitting non-linear relationship between rolling total flow rate (cfs) into Lake Worth Lagoon and mean monthly percent organic content (%) at each station. Flow was recorded at the S155 structure by the South Florida Water Management District.", fig.height = 5, fig.width = 8, fig.fullwidth=TRUE}
+#
+OrgP_best <- extract_model_coefficients(models_flow_orgp$models) %>%
+  group_by(other_station) %>% 
+  slice_max(fit_stat) %>% 
+  ungroup() %>%
+  dplyr::select(model_name)
+#
+flow_preds2 <- seq(
+  min(flow_sed$Flow, na.rm = TRUE),
+  max(flow_sed$Flow, na.rm = TRUE),
+  length.out = 200)
+#
+OrgP_plots <- list()
+OP_fit_check_list <- list()
+
+# Model fit 
+for(i in seq_len(nrow(OrgP_best))){
+  # Get model name
+  model_name <- OrgP_best$model_name[i]
+  # Model data
+  df5A <- models_flow_orgp$data_lookup[[model_name]]
+      # Remove invalid observations
+    df5A <- df5A %>%
+      filter(
+        is.finite(Flow),
+        Flow > 0,
+        is.finite(PctOrganicMean),
+        PctOrganicMean > 0) 
+    
+  # Model fit
+  fit5A <- quantreg::rq(log(PctOrganicMean) ~ log(Flow) + I(log(Flow)^2),
+                       tau = 0.95,
+                       data = df5A)
+  
+  # Check
+    df5A_check <- df5A %>%
+      mutate(
+        predicted = as.numeric(
+          exp(predict(fit5A, newdata = df5A))))
+    # Store diagnostic results
+    OP_fit_check_list[[model_name]] <- df5A_check %>%
+      summarise(
+        Observations = n(),
+        Mean_observed = mean(PctOrganicMean, na.rm = TRUE),
+        Mean_predicted = mean(predicted, na.rm = TRUE),
+        Pct_below_fit = mean(
+          PctOrganicMean <= predicted,
+          na.rm = TRUE
+        ) * 100
+      ) %>%
+      mutate(
+        other_station = station,
+        model_name = model_name,
+        Quantile = 0.95
+      )
+    
+  # Model predictions
+   pred_df5A <- data.frame(
+      Flow = flow_preds2) %>%
+      mutate(
+        fitted = exp(
+          predict(fit5A,
+                  newdata = data.frame(Flow = Flow))),
+        model_name = model_name) %>%
+      filter(is.finite(fitted), is.finite(Flow))
+  # Plot axis
+  dfmax_upper <- (ceiling((max(df5A$PctOrganicMean, na.rm = T)*1.05)*10)/10) 
+  momax_upper <- (ceiling((max(pred_df5A$fitted, na.rm = T)*1.05)*10)/10) #quantile(df_station$RateMean, probs = 0.95, na.rm = TRUE) #
+  if(dfmax_upper > momax_upper){max_upper <- dfmax_upper}else{max_upper <- momax_upper}
+  y_breaks <- pretty(c(0, max_upper))
+  y_max <- max(y_breaks)
+  # Model plot
+  OrgP_plots[[model_name]] <- df5A %>%
+    ggplot(aes(x = Flow, y = PctOrganicMean)) +
+    geom_point(color = "gray30",
+               size = 3) +
+    geom_line(data = pred_df5A,
+              aes(x = Flow, y = fitted),
+              color = "blue",
+              linewidth = 1.4) +
+    ggtitle(model_name) +
+    scale_x_continuous("Flow (cfs)", expand = c(0, 0), limits = c(0, 6000), breaks = seq(0, 6000, 2000)) +
+    scale_y_continuous("Percent organic content (%)", expand = c(0, 0), 
+                       limits = c(0, y_max), breaks = y_breaks) +
+    BaseForm + PlotTitle
+}
+#
+# Checks
+cat("\n Model checks: \n")
+bind_rows(OP_fit_check_list) %>%
+  gt()
+cat("\n \n")
+#
+# Combine plots (2 rows x 3 columns)
+OrgP_plots_combined <- lapply(OrgP_plots, function(p) {
+  p + theme(
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()
+  )
+})
+#
+OrgP_combined <- ggpubr::ggarrange(
+  plotlist = OrgP_plots_combined,
+  nrow = 2, ncol = 3, align = "hv")
+#
+OrgP_combined <- ggpubr::annotate_figure(
+  OrgP_combined,
+  bottom = ggpubr::text_grob("Flow (cfs)", size = 17, family = "serif"),
+  left = ggpubr::text_grob("Percent organic content (%)", rot = 90, size = 17, family = "serif"))
+#
+OrgP_combined
+#
+#
+#
+#
+```
+
+```{r Quad Flow vs percent organic all models Figure, fig.cap = "**Figure 5A2.** Non-linear relationship between total flow rate (cfs) into Lake Worth Lagoon prior to sample collection and mean monthly percent organic content (%) at each station. Flow was recorded at the S155 structure by the South Florida Water Management District.", fig.height = 5, fig.width = 8, fig.fullwidth=TRUE}
+#
+OrgP_sta_coef <- extract_model_coefficients(models_flow_orgp$models) %>%
+  ungroup() %>%
+  dplyr::select(model_name, other_station)
+#
+OrgP_sta_plots <- list()
+fit_check_list <- list()
+
+# Loop through each other_station
+for (station in unique(OrgP_sta_coef$other_station)) {
+  # Get all models for this station
+  station_models <- OrgP_sta_coef %>%
+    filter(other_station == station)
+  
+  pred_list <- list()
+  # Fit each model and generate predictions
+  for (i in seq_len(nrow(station_models))) {
+    # Model name
+    model_name <- station_models$model_name[i]
+    # Model data
+    df5A2 <- models_flow_orgp$data_lookup[[model_name]]
+    # Remove invalid observations
+    df5A2 <- df5A2 %>%
+      filter(
+        is.finite(Flow),
+        Flow > 0,
+        is.finite(PctOrganicMean),
+        PctOrganicMean > 0) 
+    
+    # Fit quantile regression
+    fit5A2 <- quantreg::rq(log(PctOrganicMean) ~ log(Flow) + I(log(Flow)^2), tau = 0.95, data = df5A2)
+    
+    # Check
+    df_check <- df5A2 %>%
+      mutate(
+        predicted = as.numeric(
+          exp(predict(fit5A2, newdata = df5A2))))
+    # Store diagnostic results
+    fit_check_list[[model_name]] <- df_check %>%
+      summarise(
+        Observations = n(),
+        Mean_observed = mean(PctOrganicMean, na.rm = TRUE),
+        Mean_predicted = mean(predicted, na.rm = TRUE),
+        Pct_below_fit = mean(
+          PctOrganicMean <= predicted,
+          na.rm = TRUE
+        ) * 100
+      ) %>%
+      mutate(
+        other_station = station,
+        model_name = model_name,
+        Quantile = 0.95
+      )
+    
+    flow_preds2 <- seq(
+      min(flow_sed$Flow, na.rm = TRUE),
+      max(flow_sed$Flow, na.rm = TRUE),
+      length.out = 200)
+    
+    # Predictions
+    pred_df5A2 <- data.frame(
+      Flow = flow_preds2) %>%
+      mutate(
+        fitted = exp(
+          predict(fit5A2,
+                  newdata = data.frame(Flow = Flow))),
+        model_name = model_name) %>%
+      filter(is.finite(fitted), is.finite(Flow))
+    
+    # Store predictions
+    pred_list[[model_name]] <- pred_df5A2
+  }
+  # Combine predictions for all models
+  pred_all <- bind_rows(pred_list) 
+  
+  fit_check_summary <- bind_rows(fit_check_list) %>%
+    dplyr::select(
+      other_station,
+      model_name,
+      Observations,
+      Mean_observed,
+      Mean_predicted,
+      Pct_below_fit,
+      Quantile
+    ) %>%
+    arrange(other_station, model_name)
+  
+  # Plot data
+  df_station <- bind_rows(
+    lapply(station_models$model_name, function(model_name) {
+      models_flow_orgp$data_lookup[[model_name]]
+    })) %>%
+    distinct()
+  
+  # Plot axis
+  dfmax_upper <- (ceiling((max(df_station$PctOrganicMean, na.rm = T)*1.05)*10)/10) #quantile(df_station$RateMean, probs = 0.95, na.rm = TRUE) #
+  momax_upper <- (ceiling((max(pred_df5A2$fitted, na.rm = T)*1.05)*10)/10) #quantile(df_station$RateMean, probs = 0.95, na.rm = TRUE) #
+  if(dfmax_upper > momax_upper){max_upper <- dfmax_upper}else{max_upper <- momax_upper}
+  y_breaks <- pretty(c(0, max_upper))
+  y_max <- max(y_breaks)
+  
+  # Model plot
+  OrgP_sta_plots[[as.character(station)]] <- df_station %>%
+    ggplot(aes(x = Flow, y = PctOrganicMean)) +
+    geom_point(color = "gray30",
+               size = 3) +
+    geom_line(data = pred_all,
+              aes(x = Flow, y = fitted,
+                  color = sub(".*_Flow", "", model_name), group = sub(".*_Flow", "", model_name)),
+              linewidth = 1.4)+
+    ggtitle(station) +
+    scale_color_discrete(breaks = c("7daySum", "14daySum", "21daySum", "28daySum"))+
+    scale_x_continuous("Flow (cfs)", expand = c(0, 0), limits = c(0, 6000), breaks = seq(0, 6000, 2000)) +
+    scale_y_continuous("Percent organic content (%)", expand = c(0, 0), 
+                       limits = c(0, y_max), breaks = y_breaks) +
+    labs(color = "Model:") +
+    BaseForm + PlotTitle
+}
+#
+# Checks
+cat("\n Model checks: \n")
+fit_check_summary %>%
+  gt()
+cat("\n \n")
+
+# Combine plots (2 rows x 3 columns)
+OrgP_sta_plots_combined <- lapply(OrgP_sta_plots, function(p) {
+  p + theme(
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()
+  )
+})
+#
+OrgP_sta_combined <- ggpubr::ggarrange(
+  plotlist = OrgP_sta_plots_combined,
+  common.legend = TRUE,
+  nrow = 2, ncol = 3, align = "hv")
+#
+OrgP_sta_combined <- ggpubr::annotate_figure(
+  OrgP_sta_combined,
+  bottom = ggpubr::text_grob("Flow (cfs)", size = 17, family = "serif"),
+  left = ggpubr::text_grob("Percent organic content (%)", rot = 90, size = 17, family = "serif"))
+#
+OrgP_sta_combined
+#
+#
+#
+#
+```
+
+```{r Quad Mean monthly flow percent organic NS models}
+#
+#
+orgp_pos <- Sedi_pos %>%
+  ungroup() %>%
+  dplyr::select(RetDate, Section, PctOrganicMean) %>%
+  rename(Date = RetDate, Station = Section) 
+#
+# 
+#
+cat("\n \n")
+cat("\n \n
+    Initial model results:\n")
+#
+OrgP_pos_res %>% 
+  group_by(other_station) %>% 
+  slice_max(fit_stat) %>%
+  dplyr::select(other_station, flow_station, fit_stat, X.Intercept., logFlow, I.logFlow.2.) %>% 
+  rename("pseudo-R2" = fit_stat) %>%
+  gt()
+# BEST: NC-North, SC-South
+#
+models_flow_orgp_pos <- fit_flow_turb_models(flow_data = flow_sed, 
+                                      associated_data = orgp_pos,
+                                      flow_col = "Flow",
+                                      other_col = "PctOrganicMean")
+#
+# UPDATE BELOW
+cat("\n
+    Updated model results:
+    \n")
+#
+extract_model_coefficients(models_flow_orgp_pos$models) %>%
+  group_by(other_station) %>% 
+  arrange(desc(fit_stat)) %>% #slice_max(fit_stat) %>%
+  dplyr::select(other_station, flow_station, fit_stat, `(Intercept)`, logFlow, `I(logFlow^2)`) %>% 
+  rename("pseudo-R2" = fit_stat) %>%
+  gt()
+#
+cat("\n \n")
+#
+#
+#
+#
+```
+
+```{r Quad Flow vs percent organic NS Figure, fig.cap = "**Figure 5B.** Non-linear relationship between rolling total flow rate (cfs) into Lake Worth Lagoon and mean monthly percent organic content (%) at stations north and south of the S155 structure. Flow was recorded at the S155 structure by the South Florida Water Management District.", fig.height = 5, fig.width = 8, fig.fullwidth=TRUE}
+#
+OrgP_pos <- extract_model_coefficients(models_flow_orgp_pos$models) %>%
+  ungroup() %>%
+  dplyr::select(model_name, other_station)
+#
+OrgP_pos_plots <- list()
+fit_check_list_pos <- list()
+
+# Loop through each other_station
+for (station in unique(OrgP_pos$other_station)) {
+  # Get all models for this station
+  station_models <- OrgP_pos %>%
+    filter(other_station == station)
+  
+  pred_list <- list()
+  # Fit each model and generate predictions
+  for (i in seq_len(nrow(station_models))) {
+    # Model name
+    model_name <- station_models$model_name[i]
+    # Model data
+    df5B <- models_flow_orgp_pos$data_lookup[[model_name]]
+    # Remove invalid observations
+    df5B <- df5B %>%
+      filter(
+        is.finite(Flow),
+        Flow > 0,
+        is.finite(PctOrganicMean),
+        PctOrganicMean > 0) 
+    # Fit quantile regression
+    fit5B <- quantreg::rq(log(PctOrganicMean) ~ log(Flow) + I(log(Flow)^2), tau = 0.95, data = df5B)# Store diagnostic results    
+    
+    # Check
+    df_check <- df5B %>%
+      mutate(
+        predicted = as.numeric(
+          exp(predict(fit5B, newdata = df5B))))
+    
+    fit_check_list_pos[[model_name]] <- df_check %>%
+      summarise(
+        Observations = n(),
+        Mean_observed = mean(PctOrganicMean, na.rm = TRUE),
+        Mean_predicted = mean(predicted, na.rm = TRUE),
+        Pct_below_fit = mean(
+          PctOrganicMean <= predicted,
+          na.rm = TRUE
+        ) * 100
+      ) %>%
+      mutate(
+        other_station = station,
+        model_name = model_name,
+        Quantile = 0.95
+      )
+    
+    flow_preds2 <- seq(
+      min(flow_sed$Flow, na.rm = TRUE),
+      max(flow_sed$Flow, na.rm = TRUE),
+      length.out = 200)
+    
+    # Predictions
+    pred_df5B <- data.frame(
+      Flow = flow_preds2) %>%
+      mutate(
+        fitted = exp(
+          predict(fit5B,
+                  newdata = data.frame(Flow = Flow))),
+        model_name = model_name) %>%
+      filter(is.finite(fitted), is.finite(Flow))
+    
+    # Store predictions
+    pred_list[[model_name]] <- pred_df5B
+  }
+  # Combine predictions for all models
+  pred_all <- bind_rows(pred_list)
+  
+  fit_check_summary_pos <- bind_rows(fit_check_list_pos) %>%
+    dplyr::select(
+      other_station,
+      model_name,
+      Observations,
+      Mean_observed,
+      Mean_predicted,
+      Pct_below_fit,
+      Quantile
+    ) %>%
+    arrange(other_station, model_name)
+  
+  # Plot data
+  df_station <- bind_rows(
+    lapply(station_models$model_name, function(model_name) {
+      models_flow_orgp_pos$data_lookup[[model_name]]
+      })) %>%
+    distinct()
+  
+ # Plot axis
+  dfmax_upper <- (ceiling((max(df_station$PctOrganicMean, na.rm = T)*1.05)*10)/10) #quantile(df_station$RateMean, probs = 0.95, na.rm = TRUE) #
+  momax_upper <- (ceiling((max(pred_all$fitted, na.rm = T)*1.05)*10)/10) #quantile(df_station$RateMean, probs = 0.95, na.rm = TRUE) #
+  if(dfmax_upper > momax_upper){max_upper <- dfmax_upper}else{max_upper <- momax_upper}
+  y_breaks <- pretty(c(0, max_upper))
+  y_max <- max(y_breaks)
+  
+  # Model plot
+  OrgP_pos_plots[[as.character(station)]] <- df_station %>%
+    ggplot(aes(x = Flow, y = PctOrganicMean)) +
+    geom_point(color = "gray30",
+               size = 3) +
+    geom_line(data = pred_all,
+              aes(x = Flow, y = fitted,
+                  color = sub(".*_Flow", "", model_name), group = sub(".*_Flow", "", model_name)),
+              linewidth = 1.4)+
+    ggtitle(ifelse(as.character(station) == "NC", "North", "South")) +
+    scale_color_discrete(breaks = c("7daySum", "14daySum", "21daySum", "28daySum"))+
+    scale_x_continuous("Flow (cfs)", expand = c(0, 0), limits = c(0, 6000), breaks = seq(0, 6000, 2000)) +
+    scale_y_continuous("Percent organic content (%)", expand = c(0, 0), 
+                       limits = c(0, y_max), breaks = y_breaks) +
+    labs(color = "Model") +
+    BaseForm + PlotTitle
+}
+#
+# Checks
+cat("\n Model checks: \n")
+fit_check_summary_pos %>%
+  gt()
+cat("\n \n")
+#
+# Combine plots (2 rows x 3 columns)
+OrgP_pos_plots_combined <- lapply(OrgP_pos_plots, function(p) {
+  p + theme(
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()
+  )
+})
+#
+OrgP_pos_combined <- ggpubr::ggarrange(
+  plotlist = OrgP_pos_plots_combined,
+  common.legend = TRUE,
+  nrow = 1, ncol = 2, align = "hv")
+#
+OrgP_pos_combined <- ggpubr::annotate_figure(
+  OrgP_pos_combined,
+  bottom = ggpubr::text_grob("Flow (cfs)", size = 17, family = "serif"),
+  left = ggpubr::text_grob("Percent organic content (%)", rot = 90, size = 17, family = "serif"))
+#
+OrgP_pos_combined
+#
+#
+#
+#
+```
+
+```{r Quad Flow vs percent organic (individual plots) Figure, fig.cap = "**Figure 5C.** Non-linear relationship between rolling total flow rate (cfs) into Lake Worth Lagoon and mean monthly percent organic content (%) at stations north and south of the S155 structure. Flow was recorded at the S155 structure by the South Florida Water Management District.", fig.height = 5, fig.width = 8, fig.fullwidth=TRUE}
+#
+OrgP_pos_all_plots <- list()
+# Model fit 
+for (model_name in names(models_flow_orgp_pos$models)){
+  # Model data
+  df5C <- models_flow_orgp_pos$data_lookup[[model_name]]
+  df5C <- df5C %>%
+      filter(
+        is.finite(Flow),
+        Flow > 0,
+        is.finite(PctOrganicMean),
+        PctOrganicMean > 0) 
+  # Model fit
+  fit5C <- quantreg::rq(log(PctOrganicMean) ~ log(Flow) + I(log(Flow)^2),
+                       tau = 0.95,
+                       data = df5C)
+  # Model predictions
+  pred_df5C <- data.frame(
+      Flow = flow_preds2) %>%
+      mutate(fitted = exp(
+          predict(fit5C,
+                  newdata = data.frame(Flow = Flow)))) %>%
+      filter(is.finite(fitted), is.finite(Flow))
+  # Plot axis
+  dfmax_upper <- (ceiling((max(df5C$PctOrganicMean, na.rm = T)*1.05)*10)/10) 
+  momax_upper <- (ceiling((max(pred_df5C$fitted, na.rm = T)*1.05)*10)/10) #quantile(df_station$RateMean, probs = 0.95, na.rm = TRUE) #
+  if(dfmax_upper > momax_upper){max_upper <- dfmax_upper}else{max_upper <- momax_upper}
+  y_breaks <- pretty(c(0, max_upper))
+  y_max <- max(y_breaks)
+  # Model plot
+  OrgP_pos_all_plots[[model_name]] <- df5C %>%
+    ggplot(aes(x = Flow, y = PctOrganicMean)) +
+    geom_point(color = "gray30",
+               size = 3) +
+    geom_line(data = pred_df5C,
+              aes(x = Flow, y = fitted),
+              color = "blue",
+              linewidth = 1.4) +
+    ggtitle(model_name) +
+    scale_x_continuous("Flow (cfs)", expand = c(0, 0), limits = c(0, 6000), breaks = seq(0, 6000, 2000)) +
+    scale_y_continuous("Organic weight (g)", expand = c(0, 0), 
+                       limits = c(0, y_max), breaks = y_breaks) +
+    BaseForm + PlotTitle
+}
+#
+# Combine plots (2 rows x 3 columns)
+OrgP_pos_all_plots_combined <- lapply(OrgP_pos_all_plots, function(p) {
+  p + theme(
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()
+  )
+})
+#
+OrgP_pos_all_combined <- ggpubr::ggarrange(
+  plotlist = OrgP_pos_all_plots_combined,
+  align = "hv")
+#
+OrgP_pos_all_combined <- ggpubr::annotate_figure(
+  OrgP_pos_all_combined,
+  bottom = ggpubr::text_grob("Flow (cfs)", size = 17, family = "serif"),
+  left = ggpubr::text_grob("Percent organic content (%)", rot = 90, size = 17, family = "serif"))
+#
+OrgP_pos_all_combined
+#
 #
 #
 #

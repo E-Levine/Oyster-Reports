@@ -5,16 +5,19 @@ date: "`r Sys.Date()`"
 output: html_document
 params:
   Start_date: "2023-10-01"
-  End_date: "2025-09-30"
+  End_date: "2026-09-30"
   Excel_name: "PBC_5595"
 ---
 
-<!-- This file applies the best models and outputs report analyses. Models of best fit need to be updated in the following lines:
-  Sal: 303
-  Flow: 440  
-  Survey: 601, 704, and 829
-  Dermo: 957 and 1063
-  Rcrt: 1193
+<!-- This file applies the best models and outputs report analyses. Models of best fit need to be updated in the following lines: (LINES NEED TO BE UPDATED)
+  Sal: 325
+  Flow: 462  
+  Survey: 623, 726, and 851
+  Dermo: 978 and 1081
+  Rcrt: 1211
+  Sediment: 1349
+  Org Weight: 1483
+  Pct Organic: 1594
 
 
 ## Work flow: 
@@ -42,9 +45,20 @@ pacman::p_load(odbc, DBI, dbplyr,
   tidyverse, dplyr,  stringr, #DF manipulation
   DT, openxlsx, readxl,        #Excel
   lubridate, zoo,         #Dates
-  glmmTMB, purrr, emmeans, car, broom, multcomp, lmerTest,#Analyses
+  glmmTMB, purrr, emmeans, car, broom, multcomp, lmerTest, stats, #Analyses
   knitr, kableExtra, scales, gt, gtExtras,
   install = TRUE)
+#
+# Sediment data
+Sedi_Sites <- c("LW-L", "LW-R")
+Sedi_order <- c("LWL1", "LWL2", "LWL3", "LWR2", "LWR3", "LWR4")
+Positions <- c("North", "South")
+NorthStations <- c("LWR4", "LWL1", "LWL2")#c("0312", "0235", "0236")
+SouthStations <- c("LWR2", "LWR3", "LWL3")#c("0240", "0241", "0237")
+#
+#List of Repro stages
+Stages <- c("Dev", "Rip", "Spe", "Ind")
+#
 #
 #
 ```
@@ -98,14 +112,16 @@ Counts_df <- readWorkbook("../Data/CERP_PBC_Raw_Data.xlsx", sheet = 'SrvyCounts'
     Live = NumLive * 4,
     Dead = NumDead * 4,
     Total = case_when(grepl("Spring|Fall", Survey) ~ Live+Dead, TRUE ~ NA),
-    SurvCode = as.factor(case_when(
+    SurvCode = factor(case_when(
       Survey == "Spring 2024" ~ 1,
       Survey == "Fall 2024" ~ 2,
       Survey == "Spring 2025" ~ 3,
       Survey == "Fall 2025" ~ 4,
       Survey == "Spring 2026" ~ 5,
       Survey == "Fall 2026" ~ 6,
-      TRUE ~ NA))) %>%
+      TRUE ~ NA_real_),
+      levels = 1:6,
+    ordered = TRUE)) %>%
   # Convert LWR stations to match levels
   mutate(Station = case_when(Site == "LW-R" ~ Station-1,
                              TRUE ~ Station)) %>%
@@ -128,14 +144,16 @@ SH_df <- readWorkbook("../Data/CERP_PBC_Raw_Data.xlsx", sheet = 'SrvySHs', detec
   mutate(across(ShellHeight, ~ replace_na(.x, -999))) %>%
   # Filter to CERP sites
   filter(Site %in% Estuary_code) %>%
-  mutate(SurvCode = as.factor(case_when(
+  mutate(SurvCode = factor(case_when(
     Survey == "Spring 2024" ~ 1,
       Survey == "Fall 2024" ~ 2,
       Survey == "Spring 2025" ~ 3,
       Survey == "Fall 2025" ~ 4,
       Survey == "Spring 2026" ~ 5,
       Survey == "Fall 2026" ~ 6,
-    TRUE ~ NA_real_))) %>%
+    TRUE ~ NA_real_),
+      levels = 1:6,
+    ordered = TRUE)) %>%
   # Convert LWR stations to match levels
   mutate(Station = case_when(Site == "LW-R" ~ Station-1,
                              TRUE ~ Station)) %>%
@@ -173,16 +191,17 @@ Rcrt_df <- readWorkbook("../Data/CERP_PBC_Raw_Data.xlsx", sheet = 'Rcrt', detect
          AnalysisDate = as.factor(update(RetDate, mday = 15)),
          time = as.factor(AnalysisDate)) %>% 
   subset(RetDate > Start_date & RetDate < End_date) %>%
-  # Filter to CERP sites
+  # Filter to sites
   filter(Site %in% Estuary_code) %>%
   # Convert LWR stations to match levels
   mutate(Station = case_when(Site == "LW-R" ~ Station-1,
                              TRUE ~ Station)) %>%
     droplevels() %>%
   # Remove spat for top and bottom shells
-  mutate(Bottom = case_when(grepl("SL|LX", Site) & Shell %in% c(1, 6, 7, 12) ~ NA_real_, 
+  mutate(Bottom = case_when(grepl("SL|LX|LW-L|LW-R", Site) & Shell %in% c(1, 6, 7, 12) ~ NA_real_, 
                             Site %in% c("CR-E", "CR-W") & Shell %in% c(1, 12) ~ NA_real_, 
                             TRUE ~ NumBottom)) %>%
+  mutate(Bottom = na_if(Bottom, -999)) %>%
   mutate(BottomMonth = Bottom/(DaysDeployed/28)) %>%
   mutate(across(c(Site, Station, Rep, Shell), as.factor)) %>%
   arrange(RetDate)
@@ -205,6 +224,20 @@ Sal_df <- readWorkbook("../Data/CERP_PBC_Raw_Data.xlsx", sheet = 'WaterQuality',
          StaCode = as.factor(gsub("-", "", paste0(Site, Station)))) %>%
   arrange(RetDate)
 #
+WQ_df <- readWorkbook("../Data/CERP_PBC_Raw_Data.xlsx", sheet = 'WaterQuality', detectDates = TRUE, check.names = TRUE) %>%
+  dplyr::select(Year:Station, Temp, pH:Secchi) %>% 
+  mutate(RetDate = as.Date(RetDate, "%m/%d/%Y"),
+         AnalysisDate = as.factor(update(RetDate, mday = 15))) %>% 
+  subset(RetDate > Start_date & RetDate < End_date) %>%
+  # Filter to CERP sites
+  filter(Site %in% Estuary_code) %>%
+  # Convert LWR stations to match levels
+  mutate(Station = case_when(Site == "LW-R" ~ Station-1,
+                             TRUE ~ Station)) %>%
+    droplevels() %>%
+  mutate(across(c(Site, Station), as.factor),
+         StaCode = as.factor(gsub("-", "", paste0(Site, Station)))) %>%
+  arrange(RetDate)
 #
 ## Sediment
 Sedi_df <- readWorkbook("../Data/CERP_PBC_Raw_Data.xlsx", sheet = 'Sediment', detectDates = TRUE, check.names = TRUE) %>%
@@ -216,10 +249,37 @@ Sedi_df <- readWorkbook("../Data/CERP_PBC_Raw_Data.xlsx", sheet = 'Sediment', de
   # Convert LWR stations to match levels
   mutate(Station = as.numeric(substr(StationName, nchar(StationName), nchar(StationName)))) %>%
   mutate(Station = case_when(Site == "LW-R" ~ Station-1,
-                             TRUE ~ Station)) %>%
+                             TRUE ~ Station),
+          Position = case_when(StationName %in% NorthStations ~ "North",
+                               StationName %in% SouthStations ~ "South",
+                               TRUE ~ NA)) %>%
+  mutate(TotalDW = na_if(TotalDW, -999),
+         OrganicWeight = na_if(OrganicWeight, -999),
+         PctOrganic = na_if(PctOrganic, -999)) %>%
     droplevels() %>%
+  #Standardize to 28day month and Pct> Proportions
+    mutate(DWMonth = TotalDW/(DaysDeployed/28),
+           OWMonth = OrganicWeight/(DaysDeployed/28),
+           OrgPrev = PctOrganic/100) %>%
+  # Correct negative values
+  mutate(across(c(DWMonth, OWMonth, OrgPrev), ~ pmax(.x, 0))) %>%
   mutate(across(c(Site, StationName), as.factor)) %>%
-  arrange(RetDate)
+  arrange(RetDate, StationName) %>%
+  drop_na(DWMonth)
+#
+#
+#
+## Repro data
+Repro_df <- readWorkbook("../Data/CERP_PBC_Raw_Data.xlsx", sheet = 'Repro', detectDates = TRUE, check.names = TRUE) %>%
+  mutate(RetDate = as.Date(RetDate, format = "%m/%d/%Y")) %>% 
+  subset(RetDate >= (Start_date) & RetDate < (End_date)) %>%
+  # Filter to PBC sites
+  filter(Site %in% Estuary_code) %>%
+  # Convert LWR stations to match levels
+  mutate(Station = case_when(Site == "LW-R" ~ Station-1,
+                             TRUE ~ Station)) %>%
+    droplevels() 
+#
 #
 #
 ## FLOW
@@ -240,15 +300,24 @@ flow_list_long <- imap(flow_list, ~
     )
 )
 flow_df <- bind_rows(flow_list_long) %>%
+  filter(Analysis_Date >= Start_date & Analysis_Date <= End_date) %>%
   mutate(Year = format(Analysis_Date, format = "%Y"),
          AnalysisDate = as.factor(update(Analysis_Date, mday = 15)),
          time = as.factor(AnalysisDate)) %>%
-  #filter(Station %in% c("SLESum", "LOXSum", "Flow")) %>%
   rename("Site" = Estuary) %>%
   mutate(across(c(Site, Station, Year), as.factor)) 
 
 #
 rm(files, flow_list, flow_list_long)
+#
+## Salinity loggers
+Sali_log <- readWorkbook("../DBHYDRO/Shared_data/LW_Sali.xlsx", sheet = 'LWMean', detectDates = TRUE, check.names = TRUE) %>%
+  mutate(Date = as.Date(Date, format = "%m/%d/%Y")) %>% 
+  subset(Date >= (Start_date) & Date < (End_date)) %>%
+   mutate(Year = format(Date, format = "%Y"),
+         AnalysisDate = as.factor(Analysis_Date)) %>%
+  rename("Site" = Estuary) 
+#
 #Data selection and cleaning follows below by type of data being assessed.
 ```
 
@@ -415,8 +484,91 @@ Sali_cld_int_table %>% gt() %>%
 #
 ```
 
+```{r Salinity analyses - loggers}
+#
+SalLog <- Sali_log %>% 
+  arrange(Year, Site, AnalysisDate) %>%
+  mutate(across(c("LWMean"), ~ pmax(.x, 0)))
+#
+SalLog_Month_means <- SalLog %>% 
+  group_by(AnalysisDate) %>% 
+  summarise(
+    RawMean = mean(LWMean, na.rm = T))
+#
+# Fit best model: No random, NB
+SaliLog_model <- MASS::glm.nb(LWMean ~ AnalysisDate, data = SalLog)
+#
+#
+SaliLog_anova <- Anova(SaliLog_model, type = 3, test.statistic = "F") %>% #best_model$model
+  as.data.frame() %>%
+  tibble::rownames_to_column("Effect") %>%
+  rename(
+    `Num DF` = Df
+  ) %>%
+  filter(Effect != "Residuals") %>%
+  mutate(`Den Df` = df.residual(SaliLog_model)) %>%
+  dplyr::select(Effect, `Num DF`, `Den Df`, `F values`, `Pr(>F)`)
+#
+SaliLog_anova %>% gt() %>% 
+  tab_header(title = "Salinity") %>%
+  fmt_number(
+    columns = c('F values', 'Pr(>F)'),
+    decimals = 3)
+#
+# LSMeans
+SaliLog_surv_table <- left_join(
+  summary(emmeans(SaliLog_model, ~ AnalysisDate), infer = TRUE) %>% 
+    as.data.frame() %>% 
+    dplyr::select(AnalysisDate, emmean, SE, z.ratio, p.value) %>%
+    rename("Estimate" = emmean, "t Value" = z.ratio, "Pr > [t]" = p.value),
+  summary(emmeans(SaliLog_model, ~ AnalysisDate, type = "response")) %>% 
+    as.data.frame() %>% 
+    dplyr::select(AnalysisDate, response, SE) %>%
+    rename("Mean" = response, "SE Mean" = SE))
+# 
+SaliLog_surv_table %>% gt() %>%
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+#
+# Letters
+SaliLog_cld_mon <- multcomp::cld(
+  emmeans(SaliLog_model, ~ AnalysisDate),
+  Letters = letters,
+  adjust = "sidak"
+)
+SaliLog_cld_mon_table <- as.data.frame(SaliLog_cld_mon) %>%
+  dplyr::select(AnalysisDate, emmean, .group) %>%
+  arrange(desc(emmean)) %>%
+  rename(
+    Estimate = emmean,
+    Group = .group
+  )
+#
+left_join(SaliLog_surv_table, SaliLog_cld_mon_table) %>% 
+  left_join(SalLog_Month_means) %>% gt() %>%
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+SaliLog_cld_mon_table %>% gt() %>%
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+Sal_Month_means %>% gt() %>%
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+#
+#
+#
+#
+```
+
 <h1>--- Flow analyses --- </h1>
-```{r Flow analyses}
+```{r Flow analyses - all stations}
 #
 #
 Flow2 <- flow_df %>% 
@@ -567,6 +719,156 @@ Flow_cld_int_table %>% gt() %>%
 #
 ```
 
+```{r Flow analyses - S155}
+#
+## Yearly
+Flow3 <- flow_df %>% 
+  filter(Station == "S155_Flow") %>%
+  arrange(Year, Site, AnalysisDate, time) %>%
+  droplevels()
+#
+Flow155_Site_means <- Flow3 %>% 
+  summarise(
+    RawMean = mean(Flow, na.rm = T))
+#
+Flow155_Year_means <- Flow3 %>% 
+  group_by(Year) %>% 
+  summarise(
+    RawMean = mean(Flow, na.rm = T))
+#
+#
+# Fit best model: No random, NB
+Flow155_model <- MASS::glm.nb(Flow ~ Year, data = Flow3)
+#
+#
+Flow155_anova <- Anova(Flow155_model, type = 3, test.statistic = "F") %>% #best_model$model
+  as.data.frame() %>%
+  tibble::rownames_to_column("Effect") %>%
+  rename(
+    `Num DF` = Df
+  ) %>%
+  filter(Effect != "Residuals") %>%
+  mutate(`Den Df` = df.residual(Flow155_model)) %>%
+  dplyr::select(Effect, `Num DF`, `Den Df`, `F values`, `Pr(>F)`)
+#
+Flow155_anova %>% gt() %>% 
+  tab_header(title = "Flow") %>% 
+  fmt_number(
+    columns = c('F values', 'Pr(>F)'),
+    decimals = 3)
+#
+# LSMeans
+Flow155_surv_table <- left_join(
+  summary(emmeans(Flow155_model, ~ Year), infer = TRUE) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Year, emmean, SE, z.ratio, p.value) %>%
+    rename("Estimate" = emmean, "t Value" = z.ratio, "Pr > [t]" = p.value),
+  summary(emmeans(Flow155_model, ~ Year, type = "response")) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Year, response, SE) %>%
+    rename("Mean" = response, "SE Mean" = SE))
+# 
+Flow155_surv_table %>% gt()
+#
+#
+# Letters
+Flow155_cld_year <- multcomp::cld(
+  emmeans(Flow155_model, ~ Year),
+  Letters = letters,
+  adjust = "sidak"
+)
+Flow155_cld_year_table <- as.data.frame(Flow155_cld_year) %>%
+  dplyr::select(Year, emmean, .group) %>%
+  arrange(desc(emmean)) %>%
+  rename(
+    Estimate = emmean,
+    Group = .group
+  )
+#
+left_join(Flow155_surv_table, Flow155_cld_year_table) %>% 
+  left_join(Flow155_Year_means) %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+Flow155_cld_year_table %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+#
+#
+## Monthly
+Flow155_Month_means <- Flow3 %>% 
+  group_by(AnalysisDate) %>% 
+  summarise(
+    RawMean = mean(Flow, na.rm = T))
+#
+#
+# Fit best model: No random, NB
+Flow155M_model <- MASS::glm.nb(Flow ~ AnalysisDate, data = Flow3)
+#
+#
+Flow155M_anova <- Anova(Flow155M_model, type = 3, test.statistic = "F") %>% #best_model$model
+  as.data.frame() %>%
+  tibble::rownames_to_column("Effect") %>%
+  rename(
+    `Num DF` = Df
+  ) %>%
+  filter(Effect != "Residuals") %>%
+  mutate(`Den Df` = df.residual(Flow155M_model)) %>%
+  dplyr::select(Effect, `Num DF`, `Den Df`, `F values`, `Pr(>F)`)
+#
+Flow155M_anova %>% gt() %>% 
+  tab_header(title = "Flow") %>% 
+  fmt_number(
+    columns = c('F values', 'Pr(>F)'),
+    decimals = 3)
+#
+# LSMeans
+Flow155M_surv_table <- left_join(
+  summary(emmeans(Flow155M_model, ~ AnalysisDate), infer = TRUE) %>% 
+    as.data.frame() %>% 
+    dplyr::select(AnalysisDate, emmean, SE, z.ratio, p.value) %>%
+    rename("Estimate" = emmean, "t Value" = z.ratio, "Pr > [t]" = p.value),
+  summary(emmeans(Flow155M_model, ~ AnalysisDate, type = "response")) %>% 
+    as.data.frame() %>% 
+    dplyr::select(AnalysisDate, response, SE) %>%
+    rename("Mean" = response, "SE Mean" = SE))
+# 
+Flow155M_surv_table %>% gt()
+#
+#
+# Letters
+Flow155M_cld_year <- multcomp::cld(
+  emmeans(Flow155M_model, ~ AnalysisDate),
+  Letters = letters,
+  adjust = "sidak"
+)
+Flow155M_cld_year_table <- as.data.frame(Flow155M_cld_year) %>%
+  dplyr::select(AnalysisDate, emmean, .group) %>%
+  arrange(desc(emmean)) %>%
+  rename(
+    Estimate = emmean,
+    Group = .group
+  )
+#
+left_join(Flow155M_surv_table, Flow155M_cld_year_table) %>% 
+  left_join(Flow155_Month_means) %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+Flow155M_cld_year_table %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+#
+#
+#
+#
+#
+```
+
 <h1>--- Survey analyses --- </h1>
 ```{r Survey analyses}
 #
@@ -598,8 +900,8 @@ Surv_SiteMonth_means <- Counts2 %>%
 #
 #
 ### Live counts:
-# Fit best model: Repeated, NB
-Live_model <- glmmTMB::glmmTMB(Live ~ Site * SurvCode + ar1(SurvCode + 0 | Site:Station), data = Counts2, family = nbinom2)
+# Fit best model: No random, nb (Repeated, NB - NS)
+Live_model <- glmmTMB::glmmTMB(Live ~ Site * SurvCode, data = Counts2, family = nbinom2)
 #
 #
 Live_anova <- joint_tests(Live_model) %>% 
@@ -664,12 +966,24 @@ Live_cld_site_table <- as.data.frame(Live_cld_site) %>%
     Group = .group
   )
 #
-left_join(Live_site_table, Live_cld_site_table) %>% 
-  left_join(Surv_Site_means %>% dplyr::select(-RawMeanDR)) %>% gt() %>% 
+Live_cld_sur <- multcomp::cld(
+  emmeans(Live_model, ~ SurvCode),
+  Letters = letters,
+  adjust = "sidak"
+)
+Live_cld_sur_table <- as.data.frame(Live_cld_sur) %>%
+  dplyr::select(SurvCode, emmean, .group) %>%
+  arrange(desc(emmean)) %>%
+  rename(
+    Estimate = emmean,
+    Group = .group
+  )
+#
+left_join(Live_surv_table, Live_cld_sur_table) %>% gt() %>% 
   fmt_number(
     columns = where(is.numeric),
     decimals = 3)
-Live_cld_site_table %>% gt() %>% 
+Live_cld_sur_table %>% gt() %>% 
   fmt_number(
     columns = where(is.numeric),
     decimals = 3)
@@ -687,7 +1001,7 @@ Live_cld_int_table <- as.data.frame(Live_cld_int) %>%
     Group = .group
   )
 #
-left_join(Live_int_table, Live_cld_int_table) %>% 
+left_join(Live_int_table, Live_cld_int_table) %>% mutate(SurvCode = factor(SurvCode, levels = 1:6, ordered = TRUE)) %>%
   left_join(Surv_SiteMonth_means %>% dplyr::select(-RawMeanDR)) %>% gt() %>% 
   fmt_number(
     columns = where(is.numeric),
@@ -701,8 +1015,8 @@ Live_cld_int_table %>% gt() %>%
 #
 #
 ### Dead Ratio:
-# Fit best model: Repeated 
-Dead_model <- glmmTMB(DeadRatio ~ Site * SurvCode + ar1(SurvCode + 0 | Site:Station), 
+# Fit best model: Repeated, b
+Dead_model <- glmmTMB(DeadRatio ~ Site * SurvCode + ar1(time + 0 | Site:Station), 
                       family = "binomial", data = Counts2)
 #
 #
@@ -778,6 +1092,28 @@ Dead_cld_site_table %>% gt() %>%
     columns = where(is.numeric),
     decimals = 3)
 #
+Dead_cld_sur <- multcomp::cld(
+  emmeans(Dead_model, ~ SurvCode),
+  Letters = letters,
+  adjust = "sidak"
+)
+Dead_cld_sur_table <- as.data.frame(Dead_cld_sur) %>%
+  dplyr::select(SurvCode, emmean, .group) %>%
+  arrange(desc(emmean)) %>%
+  rename(
+    Estimate = emmean,
+    Group = .group
+  )
+#
+left_join(Dead_surv_table, Dead_cld_sur_table) %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+Dead_cld_sur_table %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
 Dead_cld_int <- multcomp::cld(
   emmeans(Dead_model, ~ Site * SurvCode),
   Letters = letters,
@@ -791,7 +1127,7 @@ Dead_cld_int_table <- as.data.frame(Dead_cld_int) %>%
     Group = .group
   )
 #
-left_join(Dead_int_table, Dead_cld_int_table) %>% 
+left_join(Dead_int_table, Dead_cld_int_table) %>% mutate(SurvCode = factor(SurvCode, levels = 1:6, ordered = TRUE)) %>% 
   left_join(Surv_SiteMonth_means %>% dplyr::select(-RawMeanLive)) %>% gt() %>% 
   fmt_number(
     columns = where(is.numeric),
@@ -827,7 +1163,7 @@ SH_SiteMonth_means <- SH2 %>%
     RawMeanSH = mean(MeanSH, na.rm = T))
 #
 # Fit best model: Repeated, NB
-Shel_model <- glmmTMB(MeanSH ~ Site * SurvCode + ar1(SurvCode + 0 | Site:Station), data = SH2, family = nbinom2)
+Shel_model <- glmmTMB(MeanSH ~ Site * SurvCode + ar1(time + 0 | Site:Station), data = SH2, family = nbinom2)
 #
 #
 Shel_anova <- joint_tests(Shel_model) %>% 
@@ -902,6 +1238,28 @@ Shel_cld_site_table %>% gt() %>%
     columns = where(is.numeric),
     decimals = 3)
 #
+Shel_cld_sur <- multcomp::cld(
+  emmeans(Shel_model, ~ SurvCode),
+  Letters = letters,
+  adjust = "sidak"
+)
+Shel_cld_sur_table <- as.data.frame(Shel_cld_sur) %>%
+  dplyr::select(SurvCode, emmean, .group) %>%
+  arrange(desc(emmean)) %>%
+  rename(
+    Estimate = emmean,
+    Group = .group
+  )
+#
+left_join(Shel_surv_table, Shel_cld_sur_table) %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+Shel_cld_sur_table %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
 Shel_cld_int <- multcomp::cld(
   emmeans(Shel_model, ~ Site * SurvCode),
   Letters = letters,
@@ -915,7 +1273,7 @@ Shel_cld_int_table <- as.data.frame(Shel_cld_int) %>%
     Group = .group
   )
 #
-left_join(Shel_int_table, Shel_cld_int_table) %>% 
+left_join(Shel_int_table, Shel_cld_int_table) %>% mutate(SurvCode = factor(SurvCode, levels = 1:6, ordered = TRUE)) %>%
   left_join(SH_SiteMonth_means) %>% gt() %>% 
   fmt_number(
     columns = where(is.numeric),
@@ -954,18 +1312,15 @@ Dermo_Site_means <- Dermo2 %>%
 #
 ### Intensity:
 # Fit best model: No random, NB
-DInt_model <- MASS::glm.nb(MeanDermo ~ Site * AnalysisDate, data = Dermo_df)
+DInt_model <- glmmTMB::glmmTMB(MeanDermo ~ Site * AnalysisDate, data = Dermo_df, family = nbinom2)
 #
 #
-DInt_anova <- Anova(DInt_model, type = 3, test.statistic = "F") %>% #best_model$model
+DInt_anova <- joint_tests(DInt_model) %>% 
   as.data.frame() %>%
-  tibble::rownames_to_column("Effect") %>%
   rename(
-    `Num DF` = Df
+    "Effect" = `model term`
   ) %>%
-  filter(Effect != "Residuals") %>%
-  mutate(`Den Df` = df.residual(DInt_model)) %>%
-  dplyr::select(Effect, `Num DF`, `Den Df`, `F values`, `Pr(>F)`)
+  mutate(df2 = nobs(DInt_model) - length(fixef(DInt_model)$cond))
 #
 DInt_anova %>% gt() %>% 
   tab_header(title = "Dermo Intensity")
@@ -1059,7 +1414,7 @@ DInt_cld_int_table %>% gt() %>%
 #
 #
 ### Prevalence:
-# Fit best model: Site Random
+# Fit best model: No Random
 DPre_model <- glmmTMB(DermoPrev ~ Site * AnalysisDate, 
                       family = "binomial", data = Dermo2)
 #
@@ -1189,19 +1544,16 @@ Rcrt_SiteMonth_means <- Rcrt2 %>%
     RawMean = mean(BottomMonth_mean, na.rm = T))
 #
 #
-# Fit best model: No random, NB
-Rcrt_model <- MASS::glm.nb(BottomMonth_mean ~ Site * AnalysisDate, data = Rcrt2)
+# Fit best model: No random, nb
+Rcrt_model <- glmmTMB::glmmTMB(BottomMonth_mean ~ Site * AnalysisDate, data = Rcrt2, family = gaussian())
 #
 #
-Rcrt_anova <- Anova(Rcrt_model, type = 3, test.statistic = "F") %>% #best_model$model
+Rcrt_anova <- joint_tests(Rcrt_model) %>% 
   as.data.frame() %>%
-  tibble::rownames_to_column("Effect") %>%
   rename(
-    `Num DF` = Df
+    "Effect" = `model term`
   ) %>%
-  filter(Effect != "Residuals") %>%
-  mutate(`Den Df` = df.residual(Rcrt_model)) %>%
-  dplyr::select(Effect, `Num DF`, `Den Df`, `F values`, `Pr(>F)`)
+  mutate(df2 = nobs(Rcrt_model) - length(fixef(Rcrt_model)$cond))
 #
 Rcrt_anova %>% gt() %>% 
   tab_header(title = "Recruitment")
@@ -1210,23 +1562,23 @@ Rcrt_anova %>% gt() %>%
 Rcrt_site_table <- left_join(
   summary(emmeans(Rcrt_model, ~ Site), infer = TRUE) %>% 
     as.data.frame() %>% 
-    dplyr::select(Site, emmean, SE, z.ratio, p.value) %>%
-    rename("Estimate" = emmean, "t Value" = z.ratio, "Pr > [t]" = p.value),
+    dplyr::select(Site, emmean, SE, t.ratio, p.value) %>%
+    rename("Estimate" = emmean, "t Value" = t.ratio, "Pr > [t]" = p.value),
   summary(emmeans(Rcrt_model, ~ Site, type = "response")) %>% 
     as.data.frame() %>% 
-    dplyr::select(Site, response, SE) %>%
-    rename("Mean" = response, "SE Mean" = SE))
+    dplyr::select(Site, emmean, SE) %>%
+    rename("Mean" = emmean, "SE Mean" = SE))
 #
 #
 Rcrt_surv_table <- left_join(
   summary(emmeans(Rcrt_model, ~ AnalysisDate), infer = TRUE) %>% 
     as.data.frame() %>% 
-    dplyr::select(AnalysisDate, emmean, SE, z.ratio, p.value) %>%
-    rename("Estimate" = emmean, "t Value" = z.ratio, "Pr > [t]" = p.value),
+    dplyr::select(AnalysisDate, emmean, SE, t.ratio, p.value) %>%
+    rename("Estimate" = emmean, "t Value" = t.ratio, "Pr > [t]" = p.value),
   summary(emmeans(Rcrt_model, ~ AnalysisDate, type = "response")) %>% 
     as.data.frame() %>% 
-    dplyr::select(AnalysisDate, response, SE) %>%
-    rename("Mean" = response, "SE Mean" = SE))
+    dplyr::select(AnalysisDate, emmean, SE) %>%
+    rename("Mean" = emmean, "SE Mean" = SE))
 # 
 Rcrt_surv_table %>% gt() %>% 
   fmt_number(
@@ -1236,12 +1588,12 @@ Rcrt_surv_table %>% gt() %>%
 Rcrt_int_table <- left_join(
   summary(emmeans(Rcrt_model, ~ Site * AnalysisDate), infer = TRUE) %>% 
     as.data.frame() %>% 
-    dplyr::select(Site, AnalysisDate, emmean, SE, z.ratio, p.value) %>%
-    rename("Estimate" = emmean, "t Value" = z.ratio, "Pr > [t]" = p.value),
+    dplyr::select(Site, AnalysisDate, emmean, SE, t.ratio, p.value) %>%
+    rename("Estimate" = emmean, "t Value" = t.ratio, "Pr > [t]" = p.value),
   summary(emmeans(Rcrt_model, ~ Site * AnalysisDate, type = "response")) %>% 
     as.data.frame() %>% 
-    dplyr::select(Site, AnalysisDate, response, SE) %>%
-    rename("Mean" = response, "SE Mean" = SE))
+    dplyr::select(Site, AnalysisDate, emmean, SE) %>%
+    rename("Mean" = emmean, "SE Mean" = SE))
 #
 #
 # Letters
@@ -1301,7 +1653,1088 @@ Rcrt_cld_int_table %>% gt() %>%
 #
 ```
 
-```{r Excel output, inlcude = FALSE}
+<h1>--- Sedimentation analyses --- </h1>
+```{r Sedimentation rate analyses}
+#
+#
+# Sedimentation rate:
+Sedi2 <- Sedi_df %>% 
+  group_by(AnalysisDate, time, Site, Station, Rep) %>%
+  arrange(Site, Station, AnalysisDate, time)
+#
+Sedi3 <- Sedi2 %>%
+  ungroup() %>%
+  filter(complete.cases(dplyr::select(., DWMonth, Site, AnalysisDate, Station, time))) 
+#
+Sedi_Site_means <- Sedi2 %>% 
+  group_by(Site) %>% 
+  summarise(
+    RawMean = mean(DWMonth, na.rm = T))
+#
+Sedi_Month_means <- Sedi2 %>% 
+  group_by(AnalysisDate) %>% 
+  summarise(
+    RawMean = mean(DWMonth, na.rm = T))
+#
+Sedi_SiteMonth_means <- Sedi2 %>% 
+  group_by(AnalysisDate, Site) %>% 
+  summarise(
+    RawMean = mean(DWMonth, na.rm = T))
+#
+#
+# Fit best model: No random, nb
+Sedi_model <- glmmTMB::glmmTMB(DWMonth ~ Site * AnalysisDate, data = Sedi3, family = nbinom2)
+#
+#
+Sedi_anova <- joint_tests(Sedi_model) %>% 
+  as.data.frame() %>%
+  rename(
+    "Effect" = `model term`
+  ) %>%
+  mutate(df2 = nobs(Sedi_model) - length(fixef(Sedi_model)$cond))
+#
+Sedi_anova %>% gt() %>% 
+  tab_header(title = "Sedimentation")
+#
+# LSMeans
+Sedi_site_table <- left_join(
+  summary(emmeans(Sedi_model, ~ Site), infer = TRUE) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Site, emmean, SE, z.ratio, p.value) %>%
+    rename("Estimate" = emmean, "t Value" = z.ratio, "Pr > [t]" = p.value),
+  summary(emmeans(Sedi_model, ~ Site, type = "response")) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Site, response, SE) %>%
+    rename("Mean" = response, "SE Mean" = SE))
+#
+#
+Sedi_surv_table <- left_join(
+  summary(emmeans(Sedi_model, ~ AnalysisDate), infer = TRUE) %>% 
+    as.data.frame() %>% 
+    dplyr::select(AnalysisDate, emmean, SE, z.ratio, p.value) %>%
+    rename("Estimate" = emmean, "t Value" = z.ratio, "Pr > [t]" = p.value),
+  summary(emmeans(Sedi_model, ~ AnalysisDate, type = "response")) %>% 
+    as.data.frame() %>% 
+    dplyr::select(AnalysisDate, response, SE) %>%
+    rename("Mean" = response, "SE Mean" = SE))
+# 
+Sedi_surv_table %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+Sedi_int_table <- left_join(
+  summary(emmeans(Sedi_model, ~ Site * AnalysisDate), infer = TRUE) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Site, AnalysisDate, emmean, SE, z.ratio, p.value) %>%
+    rename("Estimate" = emmean, "t Value" = z.ratio, "Pr > [t]" = p.value),
+  summary(emmeans(Sedi_model, ~ Site * AnalysisDate, type = "response")) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Site, AnalysisDate, response, SE) %>%
+    rename("Mean" = response, "SE Mean" = SE))
+#
+#
+# Letters
+Sedi_cld_site <- multcomp::cld(
+  emmeans(Sedi_model, ~ Site),
+  Letters = letters,
+  adjust = "sidak"
+)
+Sedi_cld_site_table <- as.data.frame(Sedi_cld_site) %>%
+  dplyr::select(Site, emmean, .group) %>%
+  arrange(desc(emmean)) %>%
+  rename(
+    Estimate = emmean,
+    Group = .group
+  )
+#
+left_join(Sedi_site_table, Sedi_cld_site_table) %>% 
+  left_join(Sedi_Site_means) %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+Sedi_cld_site_table %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+Sedi_Month_means %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+Sedi_cld_int <- multcomp::cld(
+  emmeans(Sedi_model, ~ Site * AnalysisDate),
+  Letters = letters,
+  adjust = "sidak"
+)
+Sedi_cld_int_table <- as.data.frame(Sedi_cld_int) %>%
+  dplyr::select(Site, AnalysisDate, emmean, .group) %>%
+  arrange(desc(emmean)) %>%
+  rename(
+    Estimate = emmean,
+    Group = .group
+  )
+#
+left_join(Sedi_int_table, Sedi_cld_int_table) %>% 
+  left_join(Sedi_SiteMonth_means) %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+Sedi_cld_int_table %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+#
+#
+#
+```
+
+```{r Organic weight analyses}
+#
+#
+# Organic weight
+#
+Sedi4 <- Sedi2 %>%
+  ungroup() %>%
+  filter(complete.cases(dplyr::select(., OWMonth, Site, AnalysisDate, Station, time))) #
+#
+Orgw_Site_means <- Sedi2 %>% 
+  group_by(Site) %>% 
+  summarise(
+    RawOrg = mean(OWMonth, na.rm = T))
+#
+Orgw_Month_means <- Sedi2 %>% 
+  group_by(AnalysisDate) %>% 
+  summarise(
+    RawOrg = mean(OWMonth, na.rm = T))
+#
+Orgw_SiteMonth_means <- Sedi2 %>% 
+  group_by(AnalysisDate, Site) %>% 
+  summarise(
+    RawOrg = mean(OWMonth, na.rm = T))
+#
+#
+# Fit best model: Two random, norm
+Orgw_model <- glmmTMB::glmmTMB(OWMonth ~ Site * AnalysisDate, data = Sedi4, family = gaussian())
+#
+#
+Orgw_anova <- joint_tests(Orgw_model) %>% 
+  as.data.frame() %>%
+  rename(
+    "Effect" = `model term`
+  ) %>%
+  mutate(df2 = nobs(Orgw_model) - length(fixef(Orgw_model)$cond))
+#
+Orgw_anova %>% gt() %>% 
+  tab_header(title = "Organic weight")
+#
+# LSMeans
+Orgw_site_table <- left_join(
+  summary(emmeans(Orgw_model, ~ Site), infer = TRUE) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Site, emmean, SE, t.ratio, p.value) %>%
+    rename("Estimate" = emmean, "t Value" = t.ratio, "Pr > [t]" = p.value),
+  summary(emmeans(Orgw_model, ~ Site, type = "response")) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Site, emmean, SE) %>%
+    rename("Mean" = emmean, "SE Mean" = SE))
+#
+#
+Orgw_surv_table <- left_join(
+  summary(emmeans(Orgw_model, ~ AnalysisDate), infer = TRUE) %>% 
+    as.data.frame() %>% 
+    dplyr::select(AnalysisDate, emmean, SE, t.ratio, p.value) %>%
+    rename("Estimate" = emmean, "t Value" = t.ratio, "Pr > [t]" = p.value),
+  summary(emmeans(Orgw_model, ~ AnalysisDate, type = "response")) %>% 
+    as.data.frame() %>% 
+    dplyr::select(AnalysisDate, emmean, SE) %>%
+    rename("Mean" = emmean, "SE Mean" = SE))
+# 
+Orgw_surv_table %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+Orgw_int_table <- left_join(
+  summary(emmeans(Orgw_model, ~ Site * AnalysisDate), infer = TRUE) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Site, AnalysisDate, emmean, SE, t.ratio, p.value) %>%
+    rename("Estimate" = emmean, "t Value" = t.ratio, "Pr > [t]" = p.value),
+  summary(emmeans(Orgw_model, ~ Site * AnalysisDate, type = "response")) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Site, AnalysisDate, emmean, SE) %>%
+    rename("Mean" = emmean, "SE Mean" = SE))
+#
+#
+# Letters
+Orgw_cld_site <- multcomp::cld(
+  emmeans(Orgw_model, ~ Site),
+  Letters = letters,
+  adjust = "sidak"
+)
+Orgw_cld_site_table <- as.data.frame(Orgw_cld_site) %>%
+  dplyr::select(Site, emmean, .group) %>%
+  arrange(desc(emmean)) %>%
+  rename(
+    Estimate = emmean,
+    Group = .group
+  )
+#
+left_join(Orgw_site_table, Orgw_cld_site_table) %>% 
+  left_join(Orgw_Site_means) %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+Orgw_cld_site_table %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+Orgw_Month_means %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+Orgw_cld_int <- multcomp::cld(
+  emmeans(Orgw_model, ~ Site * AnalysisDate),
+  Letters = letters,
+  adjust = "sidak"
+)
+Orgw_cld_int_table <- as.data.frame(Orgw_cld_int) %>%
+  dplyr::select(Site, AnalysisDate, emmean, .group) %>%
+  arrange(desc(emmean)) %>%
+  rename(
+    Estimate = emmean,
+    Group = .group
+  )
+#
+left_join(Orgw_int_table, Orgw_cld_int_table) %>% 
+  left_join(Orgw_SiteMonth_means) %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+Orgw_cld_int_table %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+#
+#
+#
+```
+
+```{r Pct Organic analyses}
+##
+# Fit best model: Site Random
+OrgP_model <- glmmTMB(OrgPrev ~ Site * AnalysisDate + (1 | Site/Station), 
+                      family = "binomial", data = Sedi4)
+#
+#
+OrgP_Site_means <- Sedi2 %>% 
+  group_by(Site) %>% 
+  summarise(
+    RawPct = mean(OrgPrev, na.rm = T))
+#
+OrgP_Month_means <- Sedi2 %>% 
+  group_by(AnalysisDate) %>% 
+  summarise(
+    RawPct = mean(OrgPrev, na.rm = T))
+#
+OrgP_SiteMonth_means <- Sedi2 %>% 
+  group_by(AnalysisDate, Site) %>% 
+  summarise(
+    RawPct = mean(OrgPrev, na.rm = T))
+#
+#
+OrgP_anova <- joint_tests(OrgP_model) %>% 
+  as.data.frame() %>%
+  rename(
+    "Effect" = `model term`
+  ) %>%
+  mutate(df2 = nobs(OrgP_model) - length(fixef(OrgP_model)$cond))#For glmmTMB
+#
+OrgP_anova %>% gt() %>% 
+  tab_header(title = "Organic Prevalence")
+#
+# LSMeans
+OrgP_site_table <- left_join(
+  summary(emmeans(OrgP_model, ~ Site), infer = TRUE) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Site, emmean, SE, z.ratio, p.value) %>%
+    rename("Estimate" = emmean, "t Value" = z.ratio, "Pr > [t]" = p.value),
+  summary(emmeans(OrgP_model, ~ Site, type = "response")) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Site, prob, SE) %>%
+    rename("Mean" = prob, "SE Mean" = SE))
+#
+#
+OrgP_surv_table <- left_join(
+  summary(emmeans(OrgP_model, ~ AnalysisDate), infer = TRUE) %>% 
+    as.data.frame() %>% 
+    dplyr::select(AnalysisDate, emmean, SE, z.ratio, p.value) %>%
+    rename("Estimate" = emmean, "t Value" = z.ratio, "Pr > [t]" = p.value),
+  summary(emmeans(OrgP_model, ~ AnalysisDate, type = "response")) %>% 
+    as.data.frame() %>% 
+    dplyr::select(AnalysisDate, prob, SE) %>%
+    rename("Mean" = prob, "SE Mean" = SE))
+# 
+OrgP_surv_table %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+OrgP_int_table <- left_join(
+  summary(emmeans(OrgP_model, ~ Site * AnalysisDate), infer = TRUE) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Site, AnalysisDate, emmean, SE, z.ratio, p.value) %>%
+    rename("Estimate" = emmean, "t Value" = z.ratio, "Pr > [t]" = p.value),
+  summary(emmeans(OrgP_model, ~ Site * AnalysisDate, type = "response")) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Site, AnalysisDate, prob, SE) %>%
+    rename("Mean" = prob, "SE Mean" = SE))
+#
+#
+# Letters
+OrgP_cld_site <- multcomp::cld(
+  emmeans(OrgP_model, ~ Site),
+  Letters = letters,
+  adjust = "sidak"
+)
+OrgP_cld_site_table <- as.data.frame(OrgP_cld_site) %>%
+  dplyr::select(Site, emmean, .group) %>%
+  arrange(desc(emmean)) %>%
+  rename(
+    Estimate = emmean,
+    Group = .group
+  )
+#
+left_join(OrgP_site_table, OrgP_cld_site_table) %>% 
+  left_join(OrgP_Site_means) %>% dplyr::select(-RawPct) %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3) 
+OrgP_cld_site_table %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+OrgP_cld_int <- multcomp::cld(
+  emmeans(OrgP_model, ~ Site * AnalysisDate),
+  Letters = letters,
+  adjust = "sidak"
+)
+OrgP_cld_int_table <- as.data.frame(OrgP_cld_int) %>%
+  dplyr::select(Site, AnalysisDate, emmean, .group) %>%
+  arrange(desc(emmean)) %>%
+  rename(
+    Estimate = emmean,
+    Group = .group
+  )
+#
+left_join(OrgP_int_table, OrgP_cld_int_table) %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+OrgP_cld_int_table %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+#
+#
+```
+
+```{r Sedimentation rate position analyses}
+#
+#
+# Sedimentation rate:
+Sedi5 <- Sedi_df %>% 
+  group_by(AnalysisDate, time, Position, Station, Rep) %>%
+  arrange(Position, Station, AnalysisDate, time)
+#
+Sedi6 <- Sedi5 %>%
+  ungroup() %>%
+  filter(complete.cases(dplyr::select(., DWMonth, Position, AnalysisDate, Station, time))) 
+#
+Sedi_Pos_means <- Sedi5 %>% 
+  group_by(Position) %>% 
+  summarise(
+    RawMean = mean(DWMonth, na.rm = T))
+#
+Sedi_PosMonth_means <- Sedi5 %>% 
+  group_by(AnalysisDate, Position) %>% 
+  summarise(
+    RawMean = mean(DWMonth, na.rm = T))
+#
+#
+# Fit best model: Two random, nb
+Sedi_pos_model <- glmmTMB::glmmTMB(DWMonth ~ Position * AnalysisDate + (1 | Position/Station) + ar1(time + 0 | Position:Station), data = Sedi6, family = nbinom2)
+#
+#
+Sedi_pos_anova <- joint_tests(Sedi_pos_model) %>% 
+  as.data.frame() %>%
+  rename(
+    "Effect" = `model term`
+  ) %>%
+  mutate(df2 = nobs(Sedi_pos_model) - length(fixef(Sedi_pos_model)$cond))
+#
+Sedi_pos_anova %>% gt() %>% 
+  tab_header(title = "Sedimentation - Position")
+#
+# LSMeans
+Sedi_pos_table <- left_join(
+  summary(emmeans(Sedi_pos_model, ~ Position), infer = TRUE) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Position, emmean, SE, z.ratio, p.value) %>%
+    rename("Estimate" = emmean, "t Value" = z.ratio, "Pr > [t]" = p.value),
+  summary(emmeans(Sedi_pos_model, ~ Position, type = "response")) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Position, response, SE) %>%
+    rename("Mean" = response, "SE Mean" = SE))
+#
+Sedi_pos_surv_table <- left_join(
+  summary(emmeans(Sedi_pos_model, ~ AnalysisDate), infer = TRUE) %>% 
+    as.data.frame() %>% 
+    dplyr::select(AnalysisDate, emmean, SE, z.ratio, p.value) %>%
+    rename("Estimate" = emmean, "t Value" = z.ratio, "Pr > [t]" = p.value),
+  summary(emmeans(Sedi_pos_model, ~ AnalysisDate, type = "response")) %>% 
+    as.data.frame() %>% 
+    dplyr::select(AnalysisDate, response, SE) %>%
+    rename("Mean" = response, "SE Mean" = SE))
+#
+Sedi_pos_surv_table %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+Sedi_Posint_table <- left_join(
+  summary(emmeans(Sedi_pos_model, ~ Position * AnalysisDate), infer = TRUE) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Position, AnalysisDate, emmean, SE, z.ratio, p.value) %>%
+    rename("Estimate" = emmean, "t Value" = z.ratio, "Pr > [t]" = p.value),
+  summary(emmeans(Sedi_pos_model, ~ Position * AnalysisDate, type = "response")) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Position, AnalysisDate, response, SE) %>%
+    rename("Mean" = response, "SE Mean" = SE))
+#
+#
+# Letters
+Sedi_cld_pos <- multcomp::cld(
+  emmeans(Sedi_pos_model, ~ Position),
+  Letters = letters,
+  adjust = "sidak"
+)
+Sedi_cld_pos_table <- as.data.frame(Sedi_cld_pos) %>%
+  dplyr::select(Position, emmean, .group) %>%
+  arrange(desc(emmean)) %>%
+  rename(
+    Estimate = emmean,
+    Group = .group
+  )
+#
+left_join(Sedi_pos_table, Sedi_cld_pos_table) %>% 
+  left_join(Sedi_Pos_means) %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+Sedi_cld_pos_table %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+Sedi_PosMonth_means %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+Sedi_pos_cld_int <- multcomp::cld(
+  emmeans(Sedi_pos_model, ~ Position * AnalysisDate),
+  Letters = letters,
+  adjust = "sidak"
+)
+Sedi_pos_cld_int_table <- as.data.frame(Sedi_pos_cld_int) %>%
+  dplyr::select(Position, AnalysisDate, emmean, .group) %>%
+  arrange(desc(emmean)) %>%
+  rename(
+    Estimate = emmean,
+    Group = .group
+  )
+#
+left_join(Sedi_Posint_table, Sedi_pos_cld_int_table) %>% 
+  left_join(Sedi_PosMonth_means) %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+Sedi_pos_cld_int_table %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+#
+#
+#
+```
+
+```{r Organic weight position analyses}
+#
+#
+# Organic weight
+#
+Sedi8 <- Sedi5 %>%
+  ungroup() %>%
+  filter(complete.cases(dplyr::select(., OWMonth, Position, AnalysisDate, Station, time))) #
+#
+Orgw_Pos_means <- Sedi8 %>% 
+  group_by(Position) %>% 
+  summarise(
+    RawOrg = mean(OWMonth, na.rm = T))
+#
+Orgw_PosMonth_means <- Sedi8 %>% 
+  group_by(AnalysisDate, Position) %>% 
+  summarise(
+    RawOrg = mean(OWMonth, na.rm = T))
+#
+#
+# Fit best model: No random, NB
+OrgwP_model <- glmmTMB::glmmTMB(OWMonth ~ Position * AnalysisDate, data = Sedi8, family = nbinom2)
+#
+#
+OrgwP_anova <- joint_tests(OrgwP_model) %>% 
+  as.data.frame() %>%
+  rename(
+    "Effect" = `model term`
+  ) %>%
+  mutate(df2 = nobs(OrgwP_model) - length(fixef(OrgwP_model)$cond))
+#
+OrgwP_anova %>% gt() %>% 
+  tab_header(title = "Organic weight - Position")
+#
+# LSMeans
+Orgw_pos_table <- left_join(
+  summary(emmeans(OrgwP_model, ~ Position), infer = TRUE) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Position, emmean, SE, z.ratio, p.value) %>%
+    rename("Estimate" = emmean, "t Value" = z.ratio, "Pr > [t]" = p.value),
+  summary(emmeans(OrgwP_model, ~ Position, type = "response")) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Position, response, SE) %>%
+    rename("Mean" = response, "SE Mean" = SE))
+#
+#
+OrgwP_surv_table <- left_join(
+  summary(emmeans(OrgwP_model, ~ AnalysisDate), infer = TRUE) %>% 
+    as.data.frame() %>% 
+    dplyr::select(AnalysisDate, emmean, SE, z.ratio, p.value) %>%
+    rename("Estimate" = emmean, "t Value" = z.ratio, "Pr > [t]" = p.value),
+  summary(emmeans(OrgwP_model, ~ AnalysisDate, type = "response")) %>% 
+    as.data.frame() %>% 
+    dplyr::select(AnalysisDate, response, SE) %>%
+    rename("Mean" = response, "SE Mean" = SE))
+# 
+OrgwP_surv_table %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+OrgwP_int_table <- left_join(
+  summary(emmeans(OrgwP_model, ~ Position * AnalysisDate), infer = TRUE) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Position, AnalysisDate, emmean, SE, z.ratio, p.value) %>%
+    rename("Estimate" = emmean, "t Value" = z.ratio, "Pr > [t]" = p.value),
+  summary(emmeans(OrgwP_model, ~ Position * AnalysisDate, type = "response")) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Position, AnalysisDate, response, SE) %>%
+    rename("Mean" = response, "SE Mean" = SE))
+#
+#
+# Letters
+Orgw_cld_pos <- multcomp::cld(
+  emmeans(OrgwP_model, ~ Position),
+  Letters = letters,
+  adjust = "sidak"
+)
+Orgw_cld_pos_table <- as.data.frame(Orgw_cld_pos) %>%
+  dplyr::select(Position, emmean, .group) %>%
+  arrange(desc(emmean)) %>%
+  rename(
+    Estimate = emmean,
+    Group = .group
+  )
+#
+left_join(Orgw_pos_table, Orgw_cld_pos_table) %>% 
+  left_join(Orgw_Pos_means) %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+Orgw_cld_pos_table %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+Orgw_PosMonth_means %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+OrgwP_cld_int <- multcomp::cld(
+  emmeans(OrgwP_model, ~ Position * AnalysisDate),
+  Letters = letters,
+  adjust = "sidak"
+)
+OrgwP_cld_int_table <- as.data.frame(OrgwP_cld_int) %>%
+  dplyr::select(Position, AnalysisDate, emmean, .group) %>%
+  arrange(desc(emmean)) %>%
+  rename(
+    Estimate = emmean,
+    Group = .group
+  )
+#
+left_join(OrgwP_int_table, OrgwP_cld_int_table) %>% 
+  left_join(Orgw_PosMonth_means) %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+OrgwP_cld_int_table %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+#
+#
+#
+```
+
+```{r Pct Organic position analyses}
+##
+# Fit best model: Position Random
+OrgPP_model <- glmmTMB(OrgPrev ~ Position * AnalysisDate + (1 | Site/Station), 
+                      family = "binomial", data = Sedi8)
+#
+#
+OrgP_Pos_means <- Sedi5 %>% 
+  group_by(Position) %>% 
+  summarise(
+    RawPct = mean(OrgPrev, na.rm = T))
+#
+OrgPP_Month_means <- Sedi5 %>% 
+  group_by(AnalysisDate) %>% 
+  summarise(
+    RawPct = mean(OrgPrev, na.rm = T))
+#
+OrgP_PosMonth_means <- Sedi5 %>% 
+  group_by(AnalysisDate, Position) %>% 
+  summarise(
+    RawPct = mean(OrgPrev, na.rm = T))
+#
+#
+OrgPP_anova <- joint_tests(OrgPP_model) %>% 
+  as.data.frame() %>%
+  rename(
+    "Effect" = `model term`
+  ) %>%
+  mutate(df2 = nobs(OrgPP_model) - length(fixef(OrgPP_model)$cond))#For glmmTMB
+#
+OrgPP_anova %>% gt() %>% 
+  tab_header(title = "Organic Prevalence - Position")
+#
+# LSMeans
+OrgP_pos_table <- left_join(
+  summary(emmeans(OrgPP_model, ~ Position), infer = TRUE) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Position, emmean, SE, z.ratio, p.value) %>%
+    rename("Estimate" = emmean, "t Value" = z.ratio, "Pr > [t]" = p.value),
+  summary(emmeans(OrgPP_model, ~ Position, type = "response")) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Position, prob, SE) %>%
+    rename("Mean" = prob, "SE Mean" = SE))
+#
+#
+OrgPP_surv_table <- left_join(
+  summary(emmeans(OrgPP_model, ~ AnalysisDate), infer = TRUE) %>% 
+    as.data.frame() %>% 
+    dplyr::select(AnalysisDate, emmean, SE, z.ratio, p.value) %>%
+    rename("Estimate" = emmean, "t Value" = z.ratio, "Pr > [t]" = p.value),
+  summary(emmeans(OrgPP_model, ~ AnalysisDate, type = "response")) %>% 
+    as.data.frame() %>% 
+    dplyr::select(AnalysisDate, prob, SE) %>%
+    rename("Mean" = prob, "SE Mean" = SE))
+# 
+OrgPP_surv_table %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+OrgPP_int_table <- left_join(
+  summary(emmeans(OrgPP_model, ~ Position * AnalysisDate), infer = TRUE) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Position, AnalysisDate, emmean, SE, z.ratio, p.value) %>%
+    rename("Estimate" = emmean, "t Value" = z.ratio, "Pr > [t]" = p.value),
+  summary(emmeans(OrgPP_model, ~ Position * AnalysisDate, type = "response")) %>% 
+    as.data.frame() %>% 
+    dplyr::select(Position, AnalysisDate, prob, SE) %>%
+    rename("Mean" = prob, "SE Mean" = SE))
+#
+#
+# Letters
+OrgP_cld_pos <- multcomp::cld(
+  emmeans(OrgPP_model, ~ Position),
+  Letters = letters,
+  adjust = "sidak"
+)
+OrgP_cld_pos_table <- as.data.frame(OrgP_cld_pos) %>%
+  dplyr::select(Position, emmean, .group) %>%
+  arrange(desc(emmean)) %>%
+  rename(
+    Estimate = emmean,
+    Group = .group
+  )
+#
+left_join(OrgP_pos_table, OrgP_cld_pos_table) %>% 
+  left_join(OrgP_Pos_means) %>% dplyr::select(-RawPct) %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3) 
+OrgP_cld_pos_table %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+OrgPP_cld_int <- multcomp::cld(
+  emmeans(OrgPP_model, ~ Position * AnalysisDate),
+  Letters = letters,
+  adjust = "sidak"
+)
+OrgPP_cld_int_table <- as.data.frame(OrgPP_cld_int) %>%
+  dplyr::select(Position, AnalysisDate, emmean, .group) %>%
+  arrange(desc(emmean)) %>%
+  rename(
+    Estimate = emmean,
+    Group = .group
+  )
+#
+left_join(OrgPP_int_table, OrgPP_cld_int_table) %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+OrgPP_cld_int_table %>% gt() %>% 
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 3)
+#
+#
+#
+```
+
+<h1>--- Data summaries --- </h1>
+```{r Data summary tables}
+#
+#
+## Compile most data into one table:
+Data_summ_df <- full_join(Counts2 %>% # Survey data
+                            group_by(Year, Month, Site, Station, SurvCode) %>% 
+                            summarise(Live = mean(Live, na.rm = T), 
+                                      DeadRatio =  mean(DeadRatio, na.rm = T)),
+                          SH2 %>% 
+                            group_by(Site, Station, SurvCode) %>% 
+                            summarise(SH = mean(MeanSH, na.rm = T))) %>%
+  dplyr::select(-SurvCode) %>%
+  # Salinity
+  full_join(Sal2 %>% dplyr::select(AnalysisDate, Year, Month, Site, Station, StaCode, Sal)) %>%
+  # WQ
+  full_join(WQ_df %>% dplyr::select(-RetDate)) %>%
+  # Dermo
+  full_join(Dermo2 %>% 
+              group_by(AnalysisDate, Site, Station) %>% 
+              summarise(DInt = mean(MeanDermo, na.rm = T), 
+                        DPrev = mean(DermoPrev, na.rm = T))) %>%
+  # Recruitment
+  full_join(Rcrt2 %>% 
+              group_by(AnalysisDate, Site, Station) %>% 
+              summarise(Rcrt = mean(BottomMonth_mean, na.rm = T))) %>%
+  # Sediment
+  full_join(Sedi2 %>% 
+              mutate(Station = as.factor(Station)) %>%
+              group_by(AnalysisDate, Site, Station) %>% 
+              summarise(SediRate = mean(DWMonth, na.rm = T), 
+                        OrgWt = mean(OWMonth, na.rm = T), 
+                        OrgPct = mean(OrgPrev, na.rm = T))) %>%
+  dplyr:::select(AnalysisDate, Year, Month, Site, Station, StaCode, everything())
+#
+#
+#
+## Flow data
+Flow_sum <- Flow2 %>% 
+  group_by(AnalysisDate, Station) %>% 
+  summarise(Min = min(Flow, na.rm = T), 
+            Max = max(Flow, na.rm = T), 
+            Mean = mean(Flow, na.rm = T))
+#
+#
+#
+## Repro data
+Repro_summ <- full_join(Repro_df %>% filter(ReproStage != "Z") %>%
+            group_by(Site, RetDate, ReproStage) %>%
+            summarise(Count = n()),
+          Repro_df %>% filter(ReproStage != "Z") %>%
+            group_by(Site, RetDate) %>%
+            summarise(Total = n())) %>%
+  mutate(Pct = round((Count/Total)*100,2),
+         ReproStage = factor(ReproStage, levels = seq_along(Stages), labels = Stages)) %>%
+  dplyr::select(-Count, -Total) %>% 
+  pivot_wider(names_from = c(Site, ReproStage), 
+              values_from = Pct,
+              names_glue = "{Site}_{ReproStage}") %>% 
+  arrange(RetDate) %>% 
+  mutate(across(everything(), ~replace_na(., 0)))
+#
+Repro_Ripe_summ <- Repro_summ %>% 
+  dplyr::select(RetDate, contains("Rip")) %>%
+  mutate(AveRip = rowMeans(pick(where(is.numeric)), na.rm = T)) %>%
+  dplyr::select(RetDate, AveRip)
+#
+Repro_DevRip_summ <- Repro_summ %>% 
+  dplyr::select(RetDate,contains("Dev"), contains("Rip")) %>%
+  mutate(LW_DevRip = `LW-L_Dev` + `LW-L_Rip`,
+    LWR_DevRip = `LW-R_Dev` + `LW-R_Rip`,
+    AveDevRip  = rowMeans(
+      pick(LW_DevRip, LWR_DevRip),
+      na.rm = TRUE
+    )) %>%
+  dplyr::select(RetDate, contains("DevRip"))
+#
+#
+#
+#
+#
+## Summary function monthly per station
+# Requires StaCode column and column to summarize by (e.g. "Sal")
+summarise_station_data <- function(
+    data,
+    date_col = "AnalysisDate",
+    summ_col = NULL,
+    left_pattern = "^LWL",
+    right_pattern = "^LWR",
+    digits = NULL
+) {
+
+  #Data checks
+  if (!is.data.frame(data)) {
+    stop("'data' must be a data frame or tibble.")
+  }
+  if (!date_col %in% names(data)) {
+    stop("Date column not found: ", date_col)
+  }
+
+  # Identify measurement columns
+  if (is.null(summ_col) || length(summ_col) != 1 ||
+      is.na(summ_col) || !nzchar(summ_col)) {
+    stop("Please specify 'summ_col', e.g., summ_col = 'Sal'.")
+  }
+
+  ## Data formatting
+  Temp_df <- data %>% 
+    ungroup() %>%
+    dplyr::select(date_col, StaCode, summ_col) %>% 
+    spread(key = "StaCode", value = summ_col)
+  
+  # Separate LWL and LWR measurement columns
+  measure_cols <- grep(paste0("^(?:", substring(left_pattern, 2), "|",
+                              substring(right_pattern, 2), ").*"),
+                       names(Temp_df),
+                       value = TRUE)  
+  left_cols <- grep(paste0(left_pattern, ".*"), 
+                    measure_cols,
+                    value = TRUE)
+  right_cols <- grep(paste0(right_pattern, ".*"),
+                     measure_cols,
+                     value = TRUE)
+
+  if (length(left_cols) == 0 || length(right_cols) == 0) {
+    stop("No matching measurement columns found for both groups.")
+  }
+
+  # Check numeric columns
+  non_numeric <- measure_cols[
+    !vapply(Temp_df[measure_cols], is.numeric, logical(1))
+  ]
+
+  if (length(non_numeric) > 0) {
+    stop(
+      "The following measurement columns are not numeric: ",
+      paste(non_numeric, collapse = ", "))
+  }
+
+  # Helper function for safe calculations
+  safe_min <- function(x) {
+    if (all(is.na(x))) NA_real_ else min(x, na.rm = TRUE)
+  }
+
+  safe_max <- function(x) {
+    if (all(is.na(x))) NA_real_ else max(x, na.rm = TRUE)
+  }
+
+  safe_mean <- function(x) {
+    if (all(is.na(x))) NA_real_ else mean(x, na.rm = TRUE)
+  }
+
+
+  # Date-specific means
+  Date_Means <- Temp_df %>%
+    mutate(
+      LWL_Mean = rowMeans(pick(all_of(left_cols)), na.rm = TRUE),
+      LWR_Mean = rowMeans(pick(all_of(right_cols)), na.rm = TRUE)) %>%
+    mutate(
+      across(
+        c(LWL_Mean, LWR_Mean),
+        ~ replace(.x, is.nan(.x), NA_real_))) %>%
+    dplyr::select(AnalysisDate, starts_with("LWL"), everything())
+
+  # Mean summary
+  Mean_Summary <- Date_Means %>%
+    summarise(
+      across(
+        all_of(c(measure_cols, "LWL_Mean", "LWR_Mean")),
+        safe_mean)) %>%
+    pivot_longer(
+      everything(),
+      names_to = "Variable",
+      values_to = "Mean") %>%
+  tidyr::pivot_wider(
+    names_from = Variable,
+    values_from = Mean) %>%
+    dplyr::select(starts_with("LWL"), everything())
+
+  ## Overall summary
+  # Individual measurement columns
+  Individual_Summary <- Temp_df %>%
+    summarise(
+      across(
+        all_of(measure_cols),
+        list(
+          Min = safe_min,
+          Max = safe_max,
+          Mean = safe_mean))) %>%
+    pivot_longer(
+      everything(),
+      names_to = c("Variable", ".value"),
+      names_pattern = "^(.*)_(Min|Max|Mean)$")
+
+  # Combined left and right measurements
+  Group_Summary <- bind_rows(
+    tibble(
+      Variable = "LWL_Overall",
+      Min = safe_min(unlist(Temp_df[left_cols], use.names = FALSE)),
+      Max = safe_max(unlist(Temp_df[left_cols], use.names = FALSE)),
+      Mean = safe_mean(unlist(Temp_df[left_cols], use.names = FALSE))),
+    tibble(
+      Variable = "LWR_Overall",
+      Min = safe_min(unlist(Temp_df[right_cols], use.names = FALSE)),
+      Max = safe_max(unlist(Temp_df[right_cols], use.names = FALSE)),
+      Mean = safe_mean(unlist(Temp_df[right_cols], use.names = FALSE))))
+
+  Overall_Summary <- bind_rows(
+    Individual_Summary,
+    Group_Summary)
+
+  # Optional rounding
+  if (!is.null(digits)) {
+    Date_Means <- Date_Means %>%
+      mutate(across(
+        where(is.numeric),
+        ~ round(.x, digits)))
+
+    Mean_Summary <- Mean_Summary %>%
+      mutate(across(where(is.numeric), ~round(.x, digits)))
+
+    Overall_Summary <- Overall_Summary %>%
+      mutate(across(c(Min, Max, Mean), ~ round(.x, digits)))
+  }
+
+  # Return results
+  return(list(
+    Date_Means = Date_Means,
+    Mean_Summary = Mean_Summary,
+    Overall_Summary = Overall_Summary))
+}
+#
+#
+Sal_summ <- summarise_station_data(data = Data_summ_df, date_col = "AnalysisDate", digits = 2, 
+                                   summ_col = "Sal")
+Temp_summ <- summarise_station_data(data = Data_summ_df, date_col = "AnalysisDate", digits = 2, 
+                                   summ_col = "Temp")
+DO_summ <- summarise_station_data(data = Data_summ_df, date_col = "AnalysisDate", digits = 2, 
+                                   summ_col = "DO")
+pH_summ <- summarise_station_data(data = Data_summ_df, date_col = "AnalysisDate", digits = 2, 
+                                   summ_col = "pH")
+Secchi_summ <- summarise_station_data(data = Data_summ_df, date_col = "AnalysisDate", digits = 2, 
+                                      summ_col = "Secchi")
+Live_summ <- summarise_station_data(data = Data_summ_df, date_col = "AnalysisDate", digits = 2, 
+                                    summ_col = "Live")
+Dead_summ <- summarise_station_data(data = Data_summ_df, date_col = "AnalysisDate", digits = 2, 
+                                    summ_col = "DeadRatio")
+SH_summ <- summarise_station_data(data = Data_summ_df, date_col = "AnalysisDate", digits = 2, 
+                                    summ_col = "SH")
+DInt_summ <- summarise_station_data(data = Data_summ_df, date_col = "AnalysisDate", digits = 2, 
+                                    summ_col = "DInt")
+DPre_summ <- summarise_station_data(data = Data_summ_df, date_col = "AnalysisDate", digits = 2, 
+                                    summ_col = "DPrev")
+Rcrt_summ <- summarise_station_data(data = Data_summ_df, date_col = "AnalysisDate", digits = 2, 
+                                    summ_col = "Rcrt")
+#
+Rcrt_yr_summ <- Data_summ_df %>% 
+  dplyr::select(Year, Rcrt) %>%
+  ungroup() %>%
+  group_by(Year, Site) %>%
+  summarise(Rcrt = mean(Rcrt, na.rm = T)) %>%
+  pivot_wider(names_from = Site, values_from = Rcrt)
+#
+Sedi_summ <- summarise_station_data(data = Data_summ_df, date_col = "AnalysisDate", digits = 2, 
+                                    summ_col = "SediRate")
+OrWt_summ <- summarise_station_data(data = Data_summ_df, date_col = "AnalysisDate", digits = 2, 
+                                    summ_col = "OrgWt")
+OrPc_summ <- summarise_station_data(data = Data_summ_df, date_col = "AnalysisDate", digits = 2, 
+                                    summ_col = "OrgPct")
+#
+#
+## Sediment position data
+SediPos_summ <- Sedi5 %>% 
+  group_by(AnalysisDate, Position) %>% 
+  summarise(SediRate = mean(DWMonth, na.rm = T), 
+            OrgWt = mean(OWMonth, na.rm = T), 
+            OrgPct = mean(OrgPrev, na.rm = T)) %>%
+  pivot_wider(names_from = Position,
+              values_from = c(SediRate, OrgWt, OrgPct),
+              names_glue = "{Position}_{.value}")
+#
+Pos_summ <- SediPos_summ %>% 
+  ungroup() %>%
+  summarise(across(where(is.numeric), 
+                   list(
+                     Mean = ~ mean(.x, na.rm = TRUE),
+                     Min  = ~ min(.x, na.rm = TRUE),
+                     Max  = ~ max(.x, na.rm = TRUE)),
+                   .names = "{.col}_{.fn}")) %>%
+  tidyr::pivot_longer(
+    cols = everything(),
+    names_to = c("Variable", ".value"),
+    names_pattern = "^(.*)_(Mean|Min|Max)$") %>%
+  tidyr::pivot_longer(
+    cols = c(Mean, Min, Max),
+    names_to = "Summary",
+    values_to = "Value") %>%
+  tidyr::pivot_wider(
+    names_from = Variable,
+    values_from = Value) %>%
+  mutate(Summary = factor(Summary, levels = c("Mean", "Min", "Max"))) %>%
+  arrange(Summary)
+#
+#
+#
+```
+
+```{r Excel output setup, include = FALSE}
 #
 file_path <- paste0("../PBC/", Summary_Excel_file_name, ".xlsx")
 bold_header_style <- createStyle(textDecoration = "Bold")
@@ -1313,6 +2746,9 @@ if (file.exists(file_path)) {
   wb <- createWorkbook()
 }
 #
+```
+
+```{r Excel output survey, include = FALSE}
 ## Survey Live counts
 sheet_name <- "Live"
 # Check if the sheet already exists
@@ -1322,7 +2758,7 @@ if (!(sheet_name %in% names(wb))) {
 #
 writeData(wb, sheet = sheet_name, x = Live_anova, startCol = 1, startRow = 4, headerStyle = bold_header_style)
 writeData(wb, sheet = sheet_name, x = left_join(Live_site_table, Live_cld_site_table), startCol = 1, startRow = 10, headerStyle = bold_header_style)
-writeData(wb, sheet = sheet_name, x = Live_surv_table, startCol = 1, startRow = 21, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = left_join(Live_surv_table, Live_cld_sur_table), startCol = 1, startRow = 19, headerStyle = bold_header_style)
 writeData(wb, sheet = sheet_name, x = left_join(Live_int_table,Live_cld_int_table), startCol = 1, startRow = 26, headerStyle = bold_header_style)
 writeData(wb, sheet = sheet_name, x = Live_cld_site_table, startCol = 10, startRow = 10, headerStyle = bold_header_style)
 writeData(wb, sheet = sheet_name, x = Live_cld_int_table, startCol = 11, startRow = 26, headerStyle = bold_header_style)
@@ -1336,7 +2772,7 @@ if (!(sheet_name %in% names(wb))) {
 }
 writeData(wb, sheet = sheet_name, x = Dead_anova, startCol = 1, startRow = 4, headerStyle = bold_header_style)
 writeData(wb, sheet = sheet_name, x = left_join(Dead_site_table, Dead_cld_site_table), startCol = 1, startRow = 10, headerStyle = bold_header_style)
-writeData(wb, sheet = sheet_name, x = Dead_surv_table, startCol = 1, startRow = 21, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = left_join(Dead_surv_table, Dead_cld_sur_table), startCol = 1, startRow = 19, headerStyle = bold_header_style)
 writeData(wb, sheet = sheet_name, x = left_join(Dead_int_table, Dead_cld_int_table), startCol = 1, startRow = 26, headerStyle = bold_header_style)
 writeData(wb, sheet = sheet_name, x = Dead_cld_site_table, startCol = 10, startRow = 10, headerStyle = bold_header_style)
 writeData(wb, sheet = sheet_name, x = Dead_cld_int_table, startCol = 11, startRow = 26, headerStyle = bold_header_style)
@@ -1350,13 +2786,50 @@ if (!(sheet_name %in% names(wb))) {
 }
 writeData(wb, sheet = sheet_name, x = Shel_anova, startCol = 1, startRow = 4, headerStyle = bold_header_style)
 writeData(wb, sheet = sheet_name, x = left_join(Shel_site_table, Shel_cld_site_table), startCol = 1, startRow = 10, headerStyle = bold_header_style)
-writeData(wb, sheet = sheet_name, x = Shel_surv_table, startCol = 1, startRow = 21, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = left_join(Shel_surv_table, Shel_cld_sur_table), startCol = 1, startRow = 19, headerStyle = bold_header_style)
 writeData(wb, sheet = sheet_name, x = left_join(Shel_int_table, Shel_cld_int_table), startCol = 1, startRow = 26, headerStyle = bold_header_style)
 writeData(wb, sheet = sheet_name, x = Shel_cld_site_table, startCol = 10, startRow = 10, headerStyle = bold_header_style)
 writeData(wb, sheet = sheet_name, x = Shel_cld_int_table, startCol = 11, startRow = 26, headerStyle = bold_header_style)
 #
 #
 #
+sheet_name <- "Srvy_Data"
+
+if (!(sheet_name %in% names(wb))) {
+  openxlsx::addWorksheet(wb, sheet_name)
+}
+# Live density
+writeData(wb, sheet = sheet_name, x = "LIVE DENSITY", startCol = 1, startRow = 1)
+writeData(wb, sheet = sheet_name, x = Live_summ$Date_Means %>% drop_na(), 
+          startCol = 1, startRow = 2, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Live_summ$Mean_Summary, 
+          startCol = 2, startRow = nrow(Live_summ$Date_Means %>% drop_na())+3, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Live_summ$Overall_Summary, 
+          startCol = 11, startRow = 2, headerStyle = bold_header_style)
+# Dead ratio
+writeData(wb, sheet = sheet_name, x = "DEAD RATIO", startCol = 1, startRow = 13)
+writeData(wb, sheet = sheet_name, x = Dead_summ$Date_Means %>% drop_na(), 
+          startCol = 1, startRow = 14, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Dead_summ$Mean_Summary, 
+          startCol = 2, startRow = nrow(Dead_summ$Date_Means %>% drop_na())+15, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Dead_summ$Overall_Summary, 
+          startCol = 11, startRow = 14, headerStyle = bold_header_style)
+# Shell height
+writeData(wb, sheet = sheet_name, x = "SHELL HEIGHT", startCol = 1, startRow = 25)
+writeData(wb, sheet = sheet_name, x = SH_summ$Date_Means %>% drop_na(), 
+          startCol = 1, startRow = 26, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = SH_summ$Mean_Summary, 
+          startCol = 2, startRow = nrow(SH_summ$Date_Means %>% drop_na())+27, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = SH_summ$Overall_Summary, 
+          startCol = 11, startRow = 26, headerStyle = bold_header_style)
+#
+#
+#
+#
+#
+```
+
+```{r Excel output Dermo, include=FALSE}
 ## Dermo Intensity
 sheet_name <- "DermoInt"
 # Check if the sheet already exists
@@ -1368,8 +2841,8 @@ writeData(wb, sheet = sheet_name, x = DInt_anova, startCol = 1, startRow = 4, he
 writeData(wb, sheet = sheet_name, x = left_join(DInt_site_table, DInt_cld_site_table), startCol = 1, startRow = 10, headerStyle = bold_header_style)
 writeData(wb, sheet = sheet_name, x = DInt_surv_table, startCol = 1, startRow = 20, headerStyle = bold_header_style)
 writeData(wb, sheet = sheet_name, x = left_join(DInt_int_table, DInt_cld_int_table), startCol = 10, startRow = 20, headerStyle = bold_header_style)
-writeData(wb, sheet = sheet_name, x = DInt_cld_site_table, startCol = 1, startRow = 37, headerStyle = bold_header_style)
-writeData(wb, sheet = sheet_name, x = DInt_cld_int_table, startCol = 1, startRow = 47, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = DInt_cld_site_table, startCol = 1, startRow = 58, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = DInt_cld_int_table, startCol = 5, startRow = 58, headerStyle = bold_header_style)
 #
 #
 #
@@ -1384,10 +2857,59 @@ writeData(wb, sheet = sheet_name, x = DPre_anova, startCol = 1, startRow = 4, he
 writeData(wb, sheet = sheet_name, x = left_join(DPre_site_table, DPre_cld_site_table), startCol = 1, startRow = 10, headerStyle = bold_header_style)
 writeData(wb, sheet = sheet_name, x = DPre_surv_table, startCol = 1, startRow = 20, headerStyle = bold_header_style)
 writeData(wb, sheet = sheet_name, x = left_join(DPre_int_table, DPre_cld_int_table), startCol = 10, startRow = 20, headerStyle = bold_header_style)
-writeData(wb, sheet = sheet_name, x = DPre_cld_site_table, startCol = 1, startRow = 37, headerStyle = bold_header_style)
-writeData(wb, sheet = sheet_name, x = DPre_cld_int_table, startCol = 1, startRow = 47, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = DPre_cld_site_table, startCol = 1, startRow = 58, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = DPre_cld_int_table, startCol = 5, startRow = 58, headerStyle = bold_header_style)
 #
 #
+#
+sheet_name <- "Dermo_Data"
+
+if (!(sheet_name %in% names(wb))) {
+  openxlsx::addWorksheet(wb, sheet_name)
+}
+# Intensity
+writeData(wb, sheet = sheet_name, x = "DERMO INTENSITY", startCol = 1, startRow = 1)
+writeData(wb, sheet = sheet_name, x = DInt_summ$Date_Means, 
+          startCol = 1, startRow = 2, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = DInt_summ$Mean_Summary, 
+          startCol = 2, startRow = nrow(DInt_summ$Date_Means)+3, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = DInt_summ$Overall_Summary, 
+          startCol = 11, startRow = 2, headerStyle = bold_header_style)
+# Prevalence
+writeData(wb, sheet = sheet_name, x = "DERMO PREVALENCE", startCol = 16, startRow = 1)
+writeData(wb, sheet = sheet_name, x = DPre_summ$Date_Means %>% drop_na(), 
+          startCol = 16, startRow = 2, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = DPre_summ$Mean_Summary, 
+          startCol = 17, startRow = nrow(DPre_summ$Date_Means)+3, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = DPre_summ$Overall_Summary, 
+          startCol = 26, startRow = 2, headerStyle = bold_header_style)
+#
+#
+#
+#
+```
+
+```{r Excel output Repro, include=FALSE}
+## Repro 
+sheet_name <- "Repro"
+# Check if the sheet already exists
+if (!(sheet_name %in% names(wb))) {
+    addWorksheet(wb, sheet_name)
+}
+#
+# Repro
+writeData(wb, sheet = sheet_name, x = "REPRO", startCol = 1, startRow = 1)
+writeData(wb, sheet = sheet_name, x = Repro_summ, 
+          startCol = 1, startRow = 2, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Repro_Ripe_summ, 
+          startCol = 11, startRow = 2, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Repro_DevRip_summ, 
+          startCol = 14, startRow = 2, headerStyle = bold_header_style)
+#
+#
+```
+
+```{r Excel output recruitment, include=FALSE}
 ## Recruitment
 sheet_name <- "Rcrt"
 # Check if the sheet already exists
@@ -1398,10 +2920,31 @@ writeData(wb, sheet = sheet_name, x = Rcrt_anova, startCol = 1, startRow = 4, he
 writeData(wb, sheet = sheet_name, x = left_join(Rcrt_site_table, Rcrt_cld_site_table), startCol = 1, startRow = 10, headerStyle = bold_header_style)
 writeData(wb, sheet = sheet_name, x = Rcrt_surv_table, startCol = 1, startRow = 20, headerStyle = bold_header_style)
 writeData(wb, sheet = sheet_name, x = left_join(Rcrt_int_table, Rcrt_cld_int_table), startCol = 10, startRow = 20, headerStyle = bold_header_style)
-writeData(wb, sheet = sheet_name, x = Rcrt_cld_site_table, startCol = 1, startRow = 37, headerStyle = bold_header_style)
-writeData(wb, sheet = sheet_name, x = Rcrt_cld_int_table, startCol = 1, startRow = 47, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Rcrt_cld_site_table, startCol = 1, startRow = 58, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Rcrt_cld_int_table, startCol = 5, startRow = 58, headerStyle = bold_header_style)
 #
 #
+sheet_name <- "Rcrt_data"
+# Check if the sheet already exists
+if (!(sheet_name %in% names(wb))) {
+    addWorksheet(wb, sheet_name)
+}
+writeData(wb, sheet = sheet_name, x = "RECRUITMENT", startCol = 1, startRow = 1)
+writeData(wb, sheet = sheet_name, x = Rcrt_summ$Date_Means, 
+          startCol = 1, startRow = 2, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Rcrt_summ$Mean_Summary, 
+          startCol = 2, startRow = nrow(Rcrt_summ$Date_Means)+3, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Rcrt_summ$Overall_Summary, 
+          startCol = 11, startRow = 2, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Rcrt_yr_summ, 
+          startCol = 16, startRow = 2, headerStyle = bold_header_style)
+#
+#
+#
+#
+```
+
+```{r Excel output WQ, include=FALSE}
 ## Salinity
 sheet_name <- "Salinity"
 # Check if the sheet already exists
@@ -1412,8 +2955,15 @@ writeData(wb, sheet = sheet_name, x = Sali_anova, startCol = 1, startRow = 4, he
 writeData(wb, sheet = sheet_name, x = left_join(Sali_site_table, Sali_cld_site_table), startCol = 1, startRow = 10, headerStyle = bold_header_style)
 writeData(wb, sheet = sheet_name, x = Sali_surv_table, startCol = 1, startRow = 20, headerStyle = bold_header_style)
 writeData(wb, sheet = sheet_name, x = left_join(Sali_int_table, Sali_cld_int_table), startCol = 10, startRow = 20, headerStyle = bold_header_style)
-writeData(wb, sheet = sheet_name, x = Sali_cld_site_table, startCol = 1, startRow = 37, headerStyle = bold_header_style)
-writeData(wb, sheet = sheet_name, x = Sali_cld_int_table, startCol = 1, startRow = 47, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Sali_cld_site_table, startCol = 1, startRow = 58, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Sali_cld_int_table, startCol = 5, startRow = 58, headerStyle = bold_header_style)
+#
+# Loggers
+writeData(wb, sheet = sheet_name, x = "Loggers", startCol = 23, startRow = 1, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = SaliLog_anova, startCol = 23, startRow = 3, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = left_join(SaliLog_surv_table, SaliLog_cld_mon_table), startCol = 31, startRow = 2, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = SaliLog_cld_mon_table, startCol = 23, startRow = 8, headerStyle = bold_header_style)
+#writeData(wb, sheet = sheet_name, x = SalLogMonth_means, startCol = 31, startRow = 8, headerStyle = bold_header_style)
 #
 #
 ## Flow
@@ -1430,9 +2980,211 @@ writeData(wb, sheet = sheet_name, x = Flow_cld_site_table, startCol = 1, startRo
 writeData(wb, sheet = sheet_name, x = Flow_cld_year_table, startCol = 1, startRow = 49, headerStyle = bold_header_style)
 writeData(wb, sheet = sheet_name, x = Flow_cld_int_table, startCol = 6, startRow = 43, headerStyle = bold_header_style)
 #
+writeData(wb, sheet = sheet_name, x = "S155 Yearly", startCol = 23, startRow = 1, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Flow155_anova, startCol = 23, startRow = 12, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = left_join(Flow155_surv_table, Flow155_cld_year_table), startCol = 31, startRow = 2, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Flow155_cld_year_table, startCol = 31, startRow = 8, headerStyle = bold_header_style)
+#
+writeData(wb, sheet = sheet_name, x = "S155 Monthly", startCol = 23, startRow = 21, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Flow155M_anova, startCol = 23, startRow = 22, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = left_join(Flow155M_surv_table, Flow155M_cld_year_table), startCol = 31, startRow = 22, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Flow155M_cld_year_table, startCol = 23, startRow = 28, headerStyle = bold_header_style)
 #
 #
 #
+## WQ  data summary
+sheet_name <- "WQ_Data"
+# Check if the sheet already exists
+if (!(sheet_name %in% names(wb))) {
+    addWorksheet(wb, sheet_name)
+}
+# Flow
+writeData(wb, sheet = sheet_name, x = "FLOW", startCol = 1, startRow = 1)
+writeData(wb, sheet = sheet_name, x = Flow_sum %>% filter(Station == "LWSum"), 
+          startCol = 1, startRow = 2, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Flow_sum %>% filter(Station == "S155_Flow"), 
+          startCol = 7, startRow = 2, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Flow_sum %>% filter(Station == "S41_Flow"), 
+          startCol = 13, startRow = 2, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Flow_sum %>% filter(Station == "S44_Flow"), 
+          startCol = 19, startRow = 2, headerStyle = bold_header_style)
+# Salinity
+writeData(wb, sheet = sheet_name, x = "SALINITY", startCol = 25, startRow = 1)
+writeData(wb, sheet = sheet_name, x = Sal_summ$Date_Means, 
+          startCol = 25, startRow = 2, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Sal_summ$Mean_Summary, 
+          startCol = 26, startRow = nrow(Sal_summ$Date_Means)+3, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Sal_summ$Overall_Summary, 
+          startCol = 25, startRow = nrow(Sal_summ$Date_Means)+6, headerStyle = bold_header_style)
+# Temperature
+writeData(wb, sheet = sheet_name, x = "TEMPERATURE", startCol = 35, startRow = 1)
+writeData(wb, sheet = sheet_name, x = Temp_summ$Date_Means, 
+          startCol = 35, startRow = 2, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Temp_summ$Mean_Summary, 
+          startCol = 36, startRow = nrow(Temp_summ$Date_Means)+3, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Temp_summ$Overall_Summary, 
+          startCol = 35, startRow = nrow(Temp_summ$Date_Means)+6, headerStyle = bold_header_style)
+# DO
+writeData(wb, sheet = sheet_name, x = "DO", startCol = 45, startRow = 1)
+writeData(wb, sheet = sheet_name, x = DO_summ$Date_Means, 
+          startCol = 45, startRow = 2, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = DO_summ$Mean_Summary, 
+          startCol = 46, startRow = nrow(DO_summ$Date_Means)+3, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = DO_summ$Overall_Summary, 
+          startCol = 45, startRow = nrow(DO_summ$Date_Means)+6, headerStyle = bold_header_style)
+# pH
+writeData(wb, sheet = sheet_name, x = "pH", startCol = 55, startRow = 1)
+writeData(wb, sheet = sheet_name, x = pH_summ$Date_Means, 
+          startCol = 55, startRow = 2, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = pH_summ$Mean_Summary, 
+          startCol = 56, startRow = nrow(pH_summ$Date_Means)+3, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = pH_summ$Overall_Summary, 
+          startCol = 55, startRow = nrow(pH_summ$Date_Means)+6, headerStyle = bold_header_style)
+# Secchi
+writeData(wb, sheet = sheet_name, x = "SECCHI", startCol = 65, startRow = 1)
+writeData(wb, sheet = sheet_name, x = Secchi_summ$Date_Means, 
+          startCol = 65, startRow = 2, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Secchi_summ$Mean_Summary, 
+          startCol = 66, startRow = nrow(Secchi_summ$Date_Means)+3, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Secchi_summ$Overall_Summary, 
+          startCol = 65, startRow = nrow(Secchi_summ$Date_Means)+6, headerStyle = bold_header_style)
+#
+#
+#
+#
+#
+#
+```
+
+```{r Excel output sediment, include=FALSE}
+## Sedimentation
+sheet_name <- "Sediment"
+# Check if the sheet already exists
+if (!(sheet_name %in% names(wb))) {
+    addWorksheet(wb, sheet_name)
+}
+writeData(wb, sheet = sheet_name, x = Sedi_anova, startCol = 1, startRow = 4, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = left_join(Sedi_site_table, Sedi_cld_site_table), startCol = 1, startRow = 10, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Sedi_surv_table, startCol = 1, startRow = 20, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = left_join(Sedi_int_table, Sedi_cld_int_table), startCol = 10, startRow = 20, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Sedi_cld_site_table, startCol = 1, startRow = 58, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Sedi_cld_int_table, startCol = 5, startRow = 58, headerStyle = bold_header_style)
+#
+#
+## Organic Weight
+sheet_name <- "OrgWt"
+# Check if the sheet already exists
+if (!(sheet_name %in% names(wb))) {
+    addWorksheet(wb, sheet_name)
+}
+writeData(wb, sheet = sheet_name, x = Orgw_anova, startCol = 1, startRow = 4, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = left_join(Orgw_site_table, Orgw_cld_site_table), startCol = 1, startRow = 10, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Orgw_surv_table, startCol = 1, startRow = 20, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = left_join(Orgw_int_table, Orgw_cld_int_table), startCol = 10, startRow = 20, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Orgw_cld_site_table, startCol = 1, startRow = 58, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Orgw_cld_int_table, startCol = 5, startRow = 58, headerStyle = bold_header_style)
+#
+#
+## Percent Organic
+sheet_name <- "PctOrg"
+# Check if the sheet already exists
+if (!(sheet_name %in% names(wb))) {
+    addWorksheet(wb, sheet_name)
+}
+writeData(wb, sheet = sheet_name, x = OrgP_anova, startCol = 1, startRow = 4, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = left_join(OrgP_site_table, OrgP_cld_site_table), startCol = 1, startRow = 10, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = OrgP_surv_table, startCol = 1, startRow = 20, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = left_join(OrgP_int_table, OrgP_cld_int_table), startCol = 10, startRow = 20, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = OrgP_cld_site_table, startCol = 1, startRow = 58, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = OrgP_cld_int_table, startCol = 5, startRow = 58, headerStyle = bold_header_style)
+#
+#
+## Sedimentation
+sheet_name <- "SediPos"
+# Check if the sheet already exists
+if (!(sheet_name %in% names(wb))) {
+    addWorksheet(wb, sheet_name)
+}
+writeData(wb, sheet = sheet_name, x = Sedi_pos_anova, startCol = 1, startRow = 4, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = left_join(Sedi_pos_table, Sedi_cld_pos_table), startCol = 1, startRow = 10, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Sedi_pos_surv_table, startCol = 1, startRow = 20, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = left_join(Sedi_Posint_table, Sedi_pos_cld_int_table), startCol = 10, startRow = 20, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Sedi_cld_pos_table, startCol = 1, startRow = 58, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Sedi_pos_cld_int_table, startCol = 5, startRow = 58, headerStyle = bold_header_style)
+#
+#
+## Organic Weight
+sheet_name <- "OrgWtPos"
+# Check if the sheet already exists
+if (!(sheet_name %in% names(wb))) {
+    addWorksheet(wb, sheet_name)
+}
+writeData(wb, sheet = sheet_name, x = OrgwP_anova, startCol = 1, startRow = 4, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = left_join(Orgw_pos_table, Orgw_cld_pos_table), startCol = 1, startRow = 10, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = OrgwP_surv_table, startCol = 1, startRow = 20, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = left_join(OrgwP_int_table, OrgwP_cld_int_table), startCol = 10, startRow = 20, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Orgw_cld_pos_table, startCol = 1, startRow = 58, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = OrgwP_cld_int_table, startCol = 5, startRow = 58, headerStyle = bold_header_style)
+#
+#
+## Percent Organic
+sheet_name <- "PctOrgPos"
+# Check if the sheet already exists
+if (!(sheet_name %in% names(wb))) {
+    addWorksheet(wb, sheet_name)
+}
+writeData(wb, sheet = sheet_name, x = OrgPP_anova, startCol = 1, startRow = 4, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = left_join(OrgP_pos_table, OrgP_cld_pos_table), startCol = 1, startRow = 10, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = OrgPP_surv_table, startCol = 1, startRow = 20, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = left_join(OrgPP_int_table, OrgPP_cld_int_table), startCol = 10, startRow = 20, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = OrgP_cld_pos_table, startCol = 1, startRow = 58, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = OrgPP_cld_int_table, startCol = 5, startRow = 58, headerStyle = bold_header_style)
+#
+#
+#
+## Sediment data
+sheet_name <- "Sedi_data"
+if (!(sheet_name %in% names(wb))) {
+    addWorksheet(wb, sheet_name)
+}
+#---------------------------------------------
+# Sedimentation
+writeData(wb, sheet = sheet_name, x = "SEDIMENT RATE", startCol = 1, startRow = 1)
+writeData(wb, sheet = sheet_name, x = Sedi_summ$Date_Means, 
+          startCol = 1, startRow = 2, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Sedi_summ$Mean_Summary, 
+          startCol = 2, startRow = nrow(Sedi_summ$Date_Means)+3, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Sedi_summ$Overall_Summary, 
+          startCol = 11, startRow = 2, headerStyle = bold_header_style)
+# Organic Weight
+writeData(wb, sheet = sheet_name, x = "ORGANIC WEIGHT", startCol = 17, startRow = 1)
+writeData(wb, sheet = sheet_name, x = OrWt_summ$Date_Means, 
+          startCol = 17, startRow = 2, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = OrWt_summ$Mean_Summary, 
+          startCol = 18, startRow = nrow(OrWt_summ$Date_Means)+3, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = OrWt_summ$Overall_Summary, 
+          startCol = 27, startRow = 2, headerStyle = bold_header_style)
+# Organic Percent
+writeData(wb, sheet = sheet_name, x = "PERCENT ORGANIC", startCol = 33, startRow = 1)
+writeData(wb, sheet = sheet_name, x = OrPc_summ$Date_Means, 
+          startCol = 33, startRow = 2, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = OrPc_summ$Mean_Summary, 
+          startCol = 34, startRow = nrow(OrWt_summ$Date_Means)+3, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = OrPc_summ$Overall_Summary, 
+          startCol = 43, startRow = 2, headerStyle = bold_header_style)
+#
+# Sediment - POSITION
+writeData(wb, sheet = sheet_name, x = "SEDIMENT DATA BY POSITION", startCol = 1, startRow = 45)
+writeData(wb, sheet = sheet_name, x = SediPos_summ, 
+          startCol = 1, startRow = 46, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = Pos_summ, 
+          startCol = 1, startRow = 48+nrow(SediPos_summ), headerStyle = bold_header_style)
+#
+#
+#
+```
+
+```{r Excel output save, include=FALSE}
 # Save workbook (overwrite = TRUE ensures updates)
 saveWorkbook(wb, file_path, overwrite = TRUE)
 #

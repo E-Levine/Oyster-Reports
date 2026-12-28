@@ -1,4 +1,6 @@
-##F5595 Final - Flow data relationships final coding
+##F5595 Final - Flow data relationships final coding 
+#Loads,cleans,sums data. 
+#Determines relationships. Saves summary data. 
 #
 #
 pacman::p_load(odbc, DBI, dbplyr,
@@ -24,7 +26,7 @@ Server <- "localhost\\ERICALOCALSQL" #Set the local Server to use
 Estuaries <- c("LW")
 #
 loadfonts(device = "win")
-runANDsavePlots <- c("Y")
+runANDsavePlots <- c("N")
 #
 #
 #
@@ -262,6 +264,9 @@ MeanSalinity <- merge(Salinity %>%
                         summarise(MeanSal = mean(Sal, na.rm = T)) %>%
                         pivot_wider(names_from = "Section", values_from = "MeanSal"))
 head(MeanSalinity)
+Sal_summ <- Salinity %>%
+  group_by(Station) %>%
+  rstatix::get_summary_stats(type = c("full"))
 #
 Turbidity <- bind_rows(Turb_raw %>% 
                          rename_with(~ sub("(_Turb).*", "\\1", .x)) %>% 
@@ -286,6 +291,9 @@ MeanTurbidity <- merge(Turbidity %>%
                          summarise(MeanTurb = mean(Turb, na.rm = T)) %>%
                          pivot_wider(names_from = "Section", values_from = "MeanTurb"))
 head(MeanTurbidity)
+Turb_summ <- Turbidity %>%
+  group_by(Station) %>%
+  rstatix::get_summary_stats(type = c("full"))
 #
 #
 #
@@ -311,7 +319,18 @@ Sediment_sec <- Sedi_raw %>%
             OrgWtSD = sd(OrganicWt/(as.integer(RetDate-DeployedDate)/28), na.rm = T))
 #
 head(Sediment_sec)
+Sedi_summ <- Sediment_sta %>%
+  group_by(StationName) %>%
+  rstatix::get_summary_stats(RateMean, type = c("full"))
 #
+OrgW_summ <- Sediment_sta %>%
+  group_by(StationName) %>%
+  rstatix::get_summary_stats(OrgWtMean, type = c("full"))
+#
+OrgP_summ <- Sediment_sta %>%
+  group_by(StationName) %>%
+  rstatix::get_summary_stats(PctOrganicMean, type = c("full"))
+
 #
 #
 #
@@ -388,7 +407,7 @@ saveWorkbook(
   overwrite = TRUE
 )
 #
-rm(wb, Flow_raw, Salinity, Sedi_raw, WQ_raw)
+rm(wb, Salinity, Sedi_raw, WQ_raw)
 #
 #
 #
@@ -1075,7 +1094,8 @@ models_fs_d <- fit_flow_models(flow_data = flow_t,
                                flow_col = "Flow",
                                other_col = "Sali")
 #Limit to desired models
-models_fs_d <- filter_models(models_fs_d, c("LWL20_S41", "LWL20_South", "LWL19_S44", "LWL19_North"), mode = "remove")
+models_fs_d <- filter_models(models_fs_d, c("LWL20_S41", "LWL20_South", "LWL19_S44", "LWL19_North"), 
+                             mode = "remove")
 #Plot models
 (p <- ggplot_hyperbolic_fit(resultsdf = models_fs_d$data_lookup,
                             results = models_fs_d$models,
@@ -1086,7 +1106,7 @@ models_fs_d <- filter_models(models_fs_d, c("LWL20_S41", "LWL20_South", "LWL19_S
 if(runANDsavePlots == "Y"){
   # Save combined plot:
   ggsave(
-    filename = paste0("PBC/Output/Flow/Flow_salinity_daily_curves_",Sys.Date(),".png"),
+    filename = paste0("../PBC/Output/Flow/Flow_salinity_daily_curves_",Sys.Date(),".png"),
     plot = p, width = 9, height = 5, units = "in", dpi = 300)
   #
   # Save indivudal plots:
@@ -1104,7 +1124,7 @@ if(runANDsavePlots == "Y"){
            y = "Salinity")
     
     ggsave(
-      filename = paste0("PBC/Output/Flow/Individual/Flow_salinity_daily_",m_name,"_",Sys.Date(),".png"),
+      filename = paste0("../PBC/Output/Flow/Individual/Flow_salinity_daily_",m_name,"_",Sys.Date(),".png"),
       plot = plot0, width = 9, height = 5, units = "in", dpi = 300)
   }
 } else {
@@ -1114,9 +1134,10 @@ if(runANDsavePlots == "Y"){
 #Optimal flow ranges & model formulas
 fs_daily_range <- rbind(
   flow_at_salinity_hyp2(models_fs_d$models, 10, models_fs_d$data_lookup) %>% mutate(Sal = "min", Flow = "max"), 
-  flow_at_salinity_hyp2(models_fs_d$models, 25, models_fs_d$data_lookup) %>% mutate(Sal = "max", Flow = "min")) %>%
+  flow_at_salinity_hyp2(models_fs_d$models, 20, models_fs_d$data_lookup) %>% mutate(Sal = "max", Flow = "min")) %>%
   left_join(
-    extract_model_coefficients(models_fs_d$models))
+    extract_model_coefficients(models_fs_d$models) %>% 
+      rename("salinity_station" = other_station))
 #
 fs_daily_range %>% 
   dplyr::select(salinity_station, flow_station, Sal, Flow, flow_at_target) %>% distinct()
@@ -1152,7 +1173,7 @@ models_fs_d7 <- filter_models(models_fs_d7, c("LWL20_Sum7South", "LWL20_Sum14Sou
 #
 if(runANDsavePlots == "Y"){
   ggsave(
-    filename = paste0("PBC/Output/Flow/Flow_salinity_7d_14d_curves_",Sys.Date(),".png"),
+    filename = paste0("../PBC/Output/Flow/Flow_salinity_7d_14d_curves_",Sys.Date(),".png"),
     plot = p2, width = 9, height = 5, units = "in", dpi = 300)
   #
   for (m_name in names(models_fs_d7$models)) {
@@ -1167,7 +1188,7 @@ if(runANDsavePlots == "Y"){
       labs(x = "Flow (cfs)",
            y = "Salinity")
     ggsave(
-      filename = paste0("PBC/Output/Flow/Individual/Flow_salinity_",m_name,"_",Sys.Date(),".png"),
+      filename = paste0("../PBC/Output/Flow/Individual/Flow_salinity_",m_name,"_",Sys.Date(),".png"),
       plot = plot0, width = 9, height = 5, units = "in", dpi = 300)
   }
 } else {
@@ -1177,9 +1198,10 @@ if(runANDsavePlots == "Y"){
 #Optimal flow ranges & model formulas
 fs_714_range <- rbind(
   flow_at_salinity_hyp2(models_fs_d7$models, 10, models_fs_d7$data_lookup) %>% mutate(Sal = "min", Flow = "max"), 
-  flow_at_salinity_hyp2(models_fs_d7$models, 25, models_fs_d7$data_lookup) %>% mutate(Sal = "max", Flow = "min")) %>%
+  flow_at_salinity_hyp2(models_fs_d7$models, 20, models_fs_d7$data_lookup) %>% mutate(Sal = "max", Flow = "min")) %>%
   left_join(
-    extract_model_coefficients(models_fs_d7$models))
+    extract_model_coefficients(models_fs_d7$models) %>% 
+      rename("salinity_station" = other_station))
 #
 fs_714_range %>% 
   dplyr::select(salinity_station, flow_station, Sal, Flow, flow_at_target) %>% distinct()
@@ -1189,6 +1211,13 @@ fs_714_range %>%
   mutate(fit_stat = round(fit_stat, 4)) %>% 
   arrange(model_name)
 #
+fs_714_range_best <- fs_714_range %>%
+  filter(str_detect(model_name, "North|South"))
+fs_714_range_best %>% 
+  dplyr::select(model_name, fit_stat, Flow, flow_at_target) %>% 
+  distinct() %>% 
+  mutate(fit_stat = round(fit_stat, 4)) %>% 
+  arrange(model_name)
 #
 ##
 ##
@@ -1209,11 +1238,13 @@ models_fs_m <- fit_flow_models(flow_data = flow_tm,
                                flow_col = "Flow",
                                other_col = "Sali")
 #Limit to desired models
-models_fs_m <- filter_models(models_fs_m, c("LW-R4_S44", "LWL19_S155","LWL20_S155", "LW-L1_S155",
-                                            "LW-L2_S155", "LW-L3_S155", "LW-R2_S155", "LW-R3_S155",
-                                            "LW-R4_S155", "SC_S155", "NC_S155", "LW-L3_S41",
-                                            "LW-L1_North", "LW-L2_North", "LW-L3_South", "LW-R2_South", "LW-R3_South", "LW-R4_North",
-                                            "NC_S44", "SC_S41", "NC_North", "SC_South"), 
+models_fs_m <- filter_models(models_fs_m, c("LWL19_S155", "LWL19_North", "LWL19_S41",
+                                            "LWL20_S155", "LWL20_South", "LWL20_S44", 
+                                            "LW-R4_S44", "LW-R4_S155", "LW-R4_North",  
+                                            "LW-L3_S155", "LW-L3_S41", "LW-L3_South",
+                                            "LW-L1_S155", "LW-L2_S155", "LW-R2_S155", "LW-R3_S155",
+                                            "LW-L1_North", "LW-L2_North", "LW-R2_South", "LW-R3_South", 
+                                            "SC_S155", "NC_S155", "NC_S44", "SC_S41", "NC_North", "SC_South"), 
                              mode = "keep")
 #Plot models
 (p3 <- ggplot_hyperbolic_fit(resultsdf = models_fs_m$data_lookup,
@@ -1224,7 +1255,7 @@ models_fs_m <- filter_models(models_fs_m, c("LW-R4_S44", "LWL19_S155","LWL20_S15
 #
 if(runANDsavePlots == "Y"){
   ggsave(
-    filename = paste0("PBC/Output/Flow/Flow_salinity_monthly_curves_",Sys.Date(),".png"),
+    filename = paste0("../PBC/Output/Flow/Flow_salinity_monthly_curves_",Sys.Date(),".png"),
     plot = p3, width = 9, height = 5, units = "in", dpi = 300)
   #
   for (m_name in names(models_fs_m$models)) {
@@ -1239,7 +1270,7 @@ if(runANDsavePlots == "Y"){
       labs(x = "Flow (cfs)",
            y = "Salinity")
     ggsave(
-      filename = paste0("PBC/Output/Flow/Individual/Flow_salinity_monthly_",m_name,"_",Sys.Date(),".png"),
+      filename = paste0("../PBC/Output/Flow/Individual/Flow_salinity_monthly_",m_name,"_",Sys.Date(),".png"),
       plot = plot0, width = 9, height = 5, units = "in", dpi = 300)
   }
 } else {
@@ -1249,14 +1280,24 @@ if(runANDsavePlots == "Y"){
 #Optimal flow ranges & model formulas
 fs_m_range <- rbind(
   flow_at_salinity_hyp2(models_fs_m$models, 10, models_fs_m$data_lookup) %>% mutate(Sal = "min", Flow = "max"), 
-  flow_at_salinity_hyp2(models_fs_m$models, 25, models_fs_m$data_lookup) %>% mutate(Sal = "max", Flow = "min")) %>%
+  flow_at_salinity_hyp2(models_fs_m$models, 20, models_fs_m$data_lookup) %>% mutate(Sal = "max", Flow = "min")) %>%
   left_join(
-    extract_model_coefficients(models_fs_m$models))
+    extract_model_coefficients(models_fs_m$models) %>% 
+      rename("salinity_station" = other_station))
 #
 fs_m_range %>% 
   dplyr::select(salinity_station, flow_station, Sal, Flow, flow_at_target) %>% distinct()
 fs_m_range %>% 
   dplyr::select(model_name, fit_stat) %>% 
+  distinct() %>% 
+  mutate(fit_stat = round(fit_stat, 4)) %>% 
+  arrange(model_name)
+#
+fs_m_range_best <- fs_m_range %>%
+  filter(str_detect(model_name, "North|South")) %>%
+  filter(str_detect(model_name, "19|20|NC|SC")) 
+fs_m_range_best %>% 
+  dplyr::select(model_name, fit_stat, Flow, flow_at_target) %>% 
   distinct() %>% 
   mutate(fit_stat = round(fit_stat, 4)) %>% 
   arrange(model_name)
@@ -1306,7 +1347,7 @@ ft_daily_model %>%
 if(runANDsavePlots == "Y"){
   # Save combined plot:
   ggsave(
-    filename = paste0("PBC/Output/Flow/Flow_turbidity_daily_curves_",Sys.Date(),".png"),
+    filename = paste0("../PBC/Output/Flow/Flow_turbidity_daily_curves_",Sys.Date(),".png"),
     plot = p4, width = 9, height = 5, units = "in", dpi = 300)
   #
   # Save indivudal plots:
@@ -1324,7 +1365,7 @@ if(runANDsavePlots == "Y"){
            y = "Turbidity (NTU)")
     
     ggsave(
-      filename = paste0("PBC/Output/Flow/Individual/Flow_turbidity_daily_",m_name,"_",Sys.Date(),".png"),
+      filename = paste0("../PBC/Output/Flow/Individual/Flow_turbidity_daily_",m_name,"_",Sys.Date(),".png"),
       plot = plot0, width = 9, height = 5, units = "in", dpi = 300)
   }
 } else {
@@ -1352,7 +1393,8 @@ models_ft_dlag <- fit_flow_turb_models(flow_data = flow_tlag %>% drop_na(),
                                        flow_col = "Flow1",
                                        other_col = "Turb")
 #Limit to desired models
-models_ft_dlag <- filter_models(models_ft_dlag, c("LWL20_S41", "LWL19_S44", "LWL20_South", "LWL19_North"), mode = "remove")
+models_ft_dlag <- filter_models(models_ft_dlag, c("LWL20_S41", "LWL19_S44", "LWL20_South", "LWL19_North"), 
+                                mode = "remove")
 names(models_ft_dlag$models)
 #Plot models
 (p5 <- ggplot_quad_fit(resultsdf = models_ft_dlag$data_lookup,
@@ -1371,7 +1413,7 @@ ft_dayLag1_model %>%
 if(runANDsavePlots == "Y"){
   # Save combined plot:
   ggsave(
-    filename = paste0("PBC/Output/Flow/Flow_turbidity_dayLag1_curves_",Sys.Date(),".png"),
+    filename = paste0("../PBC/Output/Flow/Flow_turbidity_dayLag1_curves_",Sys.Date(),".png"),
     plot = p5, width = 9, height = 5, units = "in", dpi = 300)
   #
   # Save indivudal plots:
@@ -1389,7 +1431,7 @@ if(runANDsavePlots == "Y"){
            y = "Turbidity (NTU)")
     
     ggsave(
-      filename = paste0("PBC/Output/Flow/Flow_turbidity_dayLag1_",m_name,"_",Sys.Date(),".png"),
+      filename = paste0("../PBC/Output/Flow/Flow_turbidity_dayLag1_",m_name,"_",Sys.Date(),".png"),
       plot = plot0, width = 9, height = 5, units = "in", dpi = 300)
   }
 } else {
@@ -1421,7 +1463,7 @@ ft_dayLag2_model %>%
 if(runANDsavePlots == "Y"){
   # Save combined plot:
   ggsave(
-    filename = paste0("PBC/Output/Flow/Flow_turbidity_dayLag2_curves_",Sys.Date(),".png"),
+    filename = paste0("../PBC/Output/Flow/Flow_turbidity_dayLag2_curves_",Sys.Date(),".png"),
     plot = p6, width = 9, height = 5, units = "in", dpi = 300)
   #
   # Save indivudal plots:
@@ -1439,7 +1481,7 @@ if(runANDsavePlots == "Y"){
            y = "Turbidity (NTU)")
     
     ggsave(
-      filename = paste0("PBC/Output/Flow/Flow_turbidity_dayLag2_",m_name,"_",Sys.Date(),".png"),
+      filename = paste0("../PBC/Output/Flow/Flow_turbidity_dayLag2_",m_name,"_",Sys.Date(),".png"),
       plot = plot0, width = 9, height = 5, units = "in", dpi = 300)
   }
 } else {
@@ -1454,14 +1496,40 @@ if(runANDsavePlots == "Y"){
 #
 ## 7day and 14day flow vs daily mean turbidity 
 head(flow_t7)
+flow_t4 <- Flow_raw %>% 
+  # Sum of daily means
+  mutate(Sum7_41 = slide_index_dbl(.x = S41_Flow, .i = Date, .f = sum, 
+                                .before = days(6)), # Current day + 6 days prior = 7 days total
+         Sum14_41 = slide_index_dbl(.x = S41_Flow, .i = Date, .f = sum, 
+                                 .before = days(13)), # Current day + 13 days prior = 14 days total
+         Sum21_41 = slide_index_dbl(.x = S41_Flow, .i = Date, .f = sum, 
+                                 .before = days(20)),
+         Sum28_41 = slide_index_dbl(.x = S41_Flow, .i = Date, .f = sum, 
+                                 .before = days(27)),
+         Sum7_44 = slide_index_dbl(.x = S44_Flow, .i = Date, .f = sum, 
+                                    .before = days(6)), # Current day + 6 days prior = 7 days total
+         Sum14_44 = slide_index_dbl(.x = S44_Flow, .i = Date, .f = sum, 
+                                     .before = days(13)), # Current day + 13 days prior = 14 days total
+         Sum21_44 = slide_index_dbl(.x = S44_Flow, .i = Date, .f = sum, 
+                                     .before = days(20)),
+         Sum28_44 = slide_index_dbl(.x = S44_Flow, .i = Date, .f = sum, 
+                                     .before = days(27))) %>% 
+  dplyr::select(Analysis_Date, Estuary, Date, Sum7_41, Sum14_41, Sum21_41, Sum28_41, 
+                Sum7_44, Sum14_44, Sum21_44, Sum28_44)%>%
+  pivot_longer(cols = c(Sum7_41, Sum14_41, Sum21_41, Sum28_41, 
+                        Sum7_44, Sum14_44, Sum21_44, Sum28_44), 
+               names_to = "Station", values_to = "Flow")
+
 #flow_t7 <- Flow_df %>% dplyr::select(Analysis_Date, Estuary, Date, Sum7, Sum14, Sum7_155, Sum14_155) %>% pivot_longer(cols = c(Sum7, Sum14, Sum7_155, Sum14_155), names_to = "Station", values_to = "Flow")
-models_ft_d7 <- fit_flow_turb_models(flow_data = flow_t7, 
+models_ft_d7 <- fit_flow_turb_models(flow_data = flow_t4, 
                                      associated_data = turb_t,
                                      flow_col = "Flow",
                                      other_col = "Turb")
 #
 #Limit to desired models
-models_ft_d7 <- filter_models(models_ft_d7, c("LWL20_Sum7South" , "LWL20_Sum14South", "LWL19_Sum7North",  "LWL19_Sum14North"), mode = "remove")
+models_ft_d7 <- filter_models(models_ft_d7, c("LWL19_Sum744", "LWL19_Sum1444", "LWL19_Sum2144", "LWL19_Sum2844", 
+                                              "LWL20_Sum741", "LWL20_Sum1441", "LWL20_Sum2141", "LWL20_Sum2841"), 
+                              mode = "remove")
 names(models_ft_d7$models)
 #
 #Plot models 
@@ -1473,7 +1541,7 @@ names(models_ft_d7$models)
 #
 if(runANDsavePlots == "Y"){
   ggsave(
-    filename = paste0("PBC/Output/Flow/Flow_turbidity_7d_14d_curves_",Sys.Date(),".png"),
+    filename = paste0("../PBC/Output/Flow/Flow_turbidity_7d_14d_curves_",Sys.Date(),".png"),
     plot = p7, width = 9, height = 5, units = "in", dpi = 300)
   #
   for (m_name in names(models_ft_d7$models)) {
@@ -1488,7 +1556,7 @@ if(runANDsavePlots == "Y"){
       labs(x = "Flow (cfs)",
            y = "Turbidity (NTU)")
     ggsave(
-      filename = paste0("PBC/Output/Flow/Individual/Flow_turbidity_",m_name,"_",Sys.Date(),".png"),
+      filename = paste0("../PBC/Output/Flow/Individual/Flow_turbidity_",m_name,"_",Sys.Date(),".png"),
       plot = plot0, width = 9, height = 5, units = "in", dpi = 300)
   }
 } else {
@@ -1564,7 +1632,7 @@ fd_s_range %>%
 #
 if(runANDsavePlots == "Y"){
   ggsave(
-    filename = paste0("PBC/Output/Flow/Flow_sediment_stations_curves_",Sys.Date(),".png"),
+    filename = paste0("../PBC/Output/Flow/Flow_sediment_stations_curves_",Sys.Date(),".png"),
     plot = p8, width = 9, height = 5, units = "in", dpi = 300)
   #
   for (m_name in names(models_fds_d7$models)) {
@@ -1579,7 +1647,7 @@ if(runANDsavePlots == "Y"){
       labs(x = "Flow (cfs)",
            y = "Sedimentation rate")
     ggsave(
-      filename = paste0("PBC/Output/Flow/Individual/Flow_sedimentation_",m_name,"_",Sys.Date(),".png"),
+      filename = paste0("../PBC/Output/Flow/Individual/Flow_sedimentation_",m_name,"_",Sys.Date(),".png"),
       plot = plot0, width = 9, height = 5, units = "in", dpi = 300)
   }
 } else {
@@ -1616,7 +1684,7 @@ fd_n_range %>%
 #
 if(runANDsavePlots == "Y"){
   ggsave(
-    filename = paste0("PBC/Output/Flow/Flow_sediment_section_curves_",Sys.Date(),".png"),
+    filename = paste0("../PBC/Output/Flow/Flow_sediment_section_curves_",Sys.Date(),".png"),
     plot = p9, width = 9, height = 5, units = "in", dpi = 300)
   #
   for (m_name in names(models_fdn_d7$models)) {
@@ -1631,7 +1699,7 @@ if(runANDsavePlots == "Y"){
       labs(x = "Flow (cfs)",
            y = "Sedimentation rate")
     ggsave(
-      filename = paste0("PBC/Output/Flow/Individual/Flow_sedimentation_",m_name,"_",Sys.Date(),".png"),
+      filename = paste0("../PBC/Output/Flow/Individual/Flow_sedimentation_",m_name,"_",Sys.Date(),".png"),
       plot = plot0, width = 9, height = 5, units = "in", dpi = 300)
   }
 } else {
@@ -1694,7 +1762,7 @@ fo_s_range %>%
 #
 if(runANDsavePlots == "Y"){
   ggsave(
-    filename = paste0("PBC/Output/Flow/Flow_organicwt_stations_curves_",Sys.Date(),".png"),
+    filename = paste0("../PBC/Output/Flow/Flow_organicwt_stations_curves_",Sys.Date(),".png"),
     plot = p10, width = 9, height = 5, units = "in", dpi = 300)
   #
   for (m_name in names(models_fdo_d7$models)) {
@@ -1709,7 +1777,7 @@ if(runANDsavePlots == "Y"){
       labs(x = "Flow (cfs)",
            y = "Organic weight (g)")
     ggsave(
-      filename = paste0("PBC/Output/Flow/Individual/Flow_organicwt_",m_name,"_",Sys.Date(),".png"),
+      filename = paste0("../PBC/Output/Flow/Individual/Flow_organicwt_",m_name,"_",Sys.Date(),".png"),
       plot = plot0, width = 9, height = 5, units = "in", dpi = 300)
   }
 } else {
@@ -1747,7 +1815,7 @@ fo_n_range %>%
 #
 if(runANDsavePlots == "Y"){
   ggsave(
-    filename = paste0("PBC/Output/Flow/Flow_organicwt_section_curves_",Sys.Date(),".png"),
+    filename = paste0("../PBC/Output/Flow/Flow_organicwt_section_curves_",Sys.Date(),".png"),
     plot = p11, width = 9, height = 5, units = "in", dpi = 300)
   #
   for (m_name in names(models_fon_d7$models)) {
@@ -1762,12 +1830,358 @@ if(runANDsavePlots == "Y"){
       labs(x = "Flow (cfs)",
            y = "Oragnic weight (g)")
     ggsave(
-      filename = paste0("PBC/Output/Flow/Flow_organicwt_",m_name,"_",Sys.Date(),".png"),
+      filename = paste0("../PBC/Output/Flow/Flow_organicwt_",m_name,"_",Sys.Date(),".png"),
       plot = plot0, width = 9, height = 5, units = "in", dpi = 300)
   }
 } else {
   message("Manually save plots using existing code or update 'runANDsavePlots' to 'Y'.")
 }
+#
+#
+#
+#
+#
+#
+### Total flow vs percent organic
+head(flow_d)
+head(Sediment_sec)
+head(Sediment_sta)
+#
+#
+orP_st <- Sediment_sta %>%
+  ungroup() %>%
+  dplyr::select(AnalysisDate, StationName, PctOrganicMean) %>%
+  rename(Date = AnalysisDate, Station = StationName) 
+orP_ns <- Sediment_sec %>%
+  ungroup() %>%
+  dplyr::select(AnalysisDate, Section, PctOrganicMean) %>%
+  rename(Date = AnalysisDate, Station = Section) 
+#
+# 
+#  By Stations:
+## 7, 14, 21, 28 day flow vs monthly organic weight
+models_fdp_d7 <- fit_flow_turb_models(flow_data = flow_d, 
+                                      associated_data = orP_st,
+                                      flow_col = "Flow",
+                                      other_col = "PctOrganicMean")
+#
+#Limit to desired models
+models_fdp_d7 <- filter_models(models_fdp_d7, c("LW-R4_Sum7South",  "LW-R4_Sum14South", "LW-R4_Sum21South", "LW-R4_Sum28South",
+                                                "LW-R3_Sum7North",  "LW-R3_Sum14North", "LW-R3_Sum21North", "LW-R3_Sum28North",
+                                                "LW-R2_Sum7North",  "LW-R2_Sum14North", "LW-R2_Sum21North", "LW-R2_Sum28North",
+                                                "LW-L3_Sum7North",  "LW-L3_Sum14North", "LW-L3_Sum21North", "LW-L3_Sum28North",
+                                                "LW-L2_Sum7South",  "LW-L2_Sum14South", "LW-L2_Sum21South","LW-L2_Sum28South",
+                                                "LW-L1_Sum7South",  "LW-L1_Sum14South", "LW-L1_Sum21South", "LW-L1_Sum28South"), 
+                               mode = "remove")
+
+##Plot models 
+(p12 <- ggplot_quad_fit(resultsdf = models_fdp_d7$data_lookup,
+                        results = models_fdp_d7$models,
+                        model_name = "all",
+                        flow_col = "Flow",
+                        value_col = "PctOrganicMean"))
+#Optimal flow ranges & model formulas
+foP_s_range <- extract_model_coefficients(models_fdp_d7$models)
+foP_s_range %>% 
+  dplyr::select(model_name, fit_stat) %>% 
+  distinct() %>% 
+  mutate(fit_stat = round(fit_stat, 4)) %>% 
+  arrange(model_name) %>%
+  print(n=75)
+#
+if(runANDsavePlots == "Y"){
+  ggsave(
+    filename = paste0("../PBC/Output/Flow/Flow_organicwt_stations_curves_",Sys.Date(),".png"),
+    plot = p12, width = 9, height = 5, units = "in", dpi = 300)
+  #
+  for (m_name in names(models_fdp_d7$models)) {
+    p0 <- ggplot_quad_fit(resultsdf = models_fdp_d7$data_lookup,
+                          results = models_fdp_d7$models,
+                          model_name = m_name,
+                          flow_col = "Flow",
+                          value_col = "PctOrganicMean")
+    plot0 <- p0 + 
+      base_theme +
+      scales_cont +
+      labs(x = "Flow (cfs)",
+           y = "Percent organic")
+    ggsave(
+      filename = paste0("../PBC/Output/Flow/Individual/Flow_Pctorganic_",m_name,"_",Sys.Date(),".png"),
+      plot = plot0, width = 9, height = 5, units = "in", dpi = 300)
+  }
+} else {
+  message("Manually save plots using existing code or update 'runANDsavePlots' to 'Y'.")
+}
+#
+#
+#
+#  By Sections:
+## 7, 14, 21, 28 day flow vs monthly sedimentation
+models_fPn_d7 <- fit_flow_turb_models(flow_data = flow_d, 
+                                      associated_data = orP_ns,
+                                      flow_col = "Flow",
+                                      other_col = "PctOrganicMean")
+#
+#Limit to desired models
+models_fPn_d7 <- filter_models(models_fPn_d7, c("NC_Sum7South",  "NC_Sum14South", "NC_Sum21South", "NC_Sum28South",
+                                                "SC_Sum7North",  "SC_Sum14North", "SC_Sum21North", "SC_Sum28North"), 
+                               mode = "remove")
+
+#Plot models 
+(p13 <- ggplot_quad_fit(resultsdf = models_fPn_d7$data_lookup,
+                        results = models_fPn_d7$models,
+                        model_name = "all",
+                        flow_col = "Flow",
+                        value_col = "PctOrganicMean"))
+#Optimal flow ranges & model formulas
+fP_n_range <- extract_model_coefficients(models_fPn_d7$models)
+fP_n_range %>% 
+  dplyr::select(model_name, fit_stat) %>% 
+  distinct() %>% 
+  mutate(fit_stat = round(fit_stat, 4)) %>% 
+  arrange(model_name) %>%
+  print(n= 25)
+#
+if(runANDsavePlots == "Y"){
+  ggsave(
+    filename = paste0("../PBC/Output/Flow/Flow_Pctorganic_section_curves_",Sys.Date(),".png"),
+    plot = p13, width = 9, height = 5, units = "in", dpi = 300)
+  #
+  for (m_name in names(models_fPn_d7$models)) {
+    p0 <- ggplot_quad_fit(resultsdf = models_fPn_d7$data_lookup,
+                          results = models_fPn_d7$models,
+                          model_name = m_name,
+                          flow_col = "Flow",
+                          value_col = "PctOrganicMean")
+    plot0 <- p0 + 
+      base_theme +
+      scales_cont +
+      labs(x = "Flow (cfs)",
+           y = "Percent oragnic weight")
+    ggsave(
+      filename = paste0("../PBC/Output/Flow/Flow_Pctorganic_",m_name,"_",Sys.Date(),".png"),
+      plot = plot0, width = 9, height = 5, units = "in", dpi = 300)
+  }
+} else {
+  message("Manually save plots using existing code or update 'runANDsavePlots' to 'Y'.")
+}
+#
+#
+#
+#
+#
+#
+#### Curves total F vs sedimentation most recent days ----
+#
+### Total flow vs sedimentation rate
+head(Flow_df)
+# Want flow at S155 fre days prior to sediment collection date
+Collection_dates <- Sediment_sec %>% ungroup() %>%
+  distinct(RetDate)
+#
+Flow_Accum <- Collection_dates %>%
+  mutate(
+    StartDate_7  = RetDate - 6,
+    StartDate_14 = RetDate - 13,
+    StartDate_21 = RetDate - 20,
+    StartDate_28 = RetDate - 27) %>%
+  left_join(Flow_df %>% dplyr::select(Date, S155_Flow),
+            by = join_by(StartDate_28 <= Date, RetDate >= Date)) %>%
+  group_by(RetDate) %>%
+  summarise(
+    Flow_7day_Sum = sum(
+      S155_Flow[Date >= first(RetDate) - 6],
+      na.rm = TRUE),
+    Flow_14day_Sum = sum(
+      S155_Flow[Date >= first(RetDate) - 13],
+      na.rm = TRUE),
+    Flow_21day_Sum = sum(
+      S155_Flow[Date >= first(RetDate) - 20],
+      na.rm = TRUE),
+    Flow_28day_Sum = sum(S155_Flow, na.rm = TRUE),
+    
+    Flow_Days_7  = sum(!is.na(S155_Flow[Date >= first(RetDate) - 6])),
+    Flow_Days_14 = sum(!is.na(S155_Flow[Date >= first(RetDate) - 13])),
+    Flow_Days_21 = sum(!is.na(S155_Flow[Date >= first(RetDate) - 20])),
+    Flow_Days_28 = sum(!is.na(S155_Flow)),
+    .groups = "drop"
+  )
+#
+# Add flow summaries back to sediment dataset
+SediDF_sta <- Sediment_sta %>%
+  dplyr::select(RetDate, StationName, RateMean, PctOrganicMean, OrgWtMean) %>%
+  left_join(
+    Flow_Accum,
+    by = c("RetDate")) %>%
+  rename("Date" = RetDate, "Station" = StationName) 
+#
+sedi_data <- SediDF_sta %>% ungroup() %>%
+  dplyr::select(AnalysisDate:OrgWtMean)
+sedi_pos_data <- Sediment_sec %>%
+  dplyr::select(AnalysisDate, RetDate, Section, RateMean, PctOrganicMean, OrgWtMean) %>%
+  rename("Date" = RetDate, "Station" = Section) 
+flow_data <- SediDF_sta %>% ungroup() %>%
+  dplyr::select(Date, Flow_7day_Sum:Flow_28day_Sum) %>%
+  pivot_longer(names_to = "Station", values_to = "Flow", cols = -c(Date))
+#
+# 
+#  By Stations:
+## 7, 14, 21, 28 day flow vs monthly sedimentation
+models_fds <- fit_flow_turb_models(flow_data = flow_data, 
+                                      associated_data = sedi_data,
+                                      flow_col = "Flow",
+                                      other_col = "RateMean")
+#
+#
+#Plot models 
+(p8 <- ggplot_quad_fit(resultsdf = models_fds$data_lookup,
+                       results = models_fds$models,
+                       model_name = "all",
+                       flow_col = "Flow",
+                       value_col = "RateMean"))
+#Optimal flow ranges & model formulas
+fSUM_range <- extract_model_coefficients(models_fds$models)
+fSUM_range %>% 
+  dplyr::select(model_name, fit_stat) %>% 
+  distinct() %>% 
+  mutate(fit_stat = round(fit_stat, 4)) %>% 
+  arrange(model_name) %>% 
+  print(n = 75)
+#
+#
+#
+#
+#  By Sections:
+## 7, 14, 21, 28 day flow vs monthly sedimentation
+models_fdn <- fit_flow_turb_models(flow_data = flow_data, 
+                                      associated_data = sedi_pos_data,
+                                      flow_col = "Flow",
+                                      other_col = "RateMean")
+#
+#Plot models 
+(p9 <- ggplot_quad_fit(resultsdf = models_fdn$data_lookup,
+                       results = models_fdn$models,
+                       model_name = "all",
+                       flow_col = "Flow",
+                       value_col = "RateMean"))
+#Optimal flow ranges & model formulas
+fSUM_n_range <- extract_model_coefficients(models_fdn$models)
+fSUM_n_range %>% 
+  dplyr::select(model_name, fit_stat) %>% 
+  distinct() %>% 
+  mutate(fit_stat = round(fit_stat, 4)) %>% 
+  arrange(model_name) %>%
+  print(n=25)
+#
+#
+##
+###
+###
+##
+#
+#
+### Total flow vs organic weight
+# 
+#  By Stations:
+## 7, 14, 21, 28 day flow vs monthly organic weight
+models_fdo <- fit_flow_turb_models(flow_data = flow_data, 
+                                      associated_data = sedi_data,
+                                      flow_col = "Flow",
+                                      other_col = "OrgWtMean")
+#
+##Plot models 
+(p10 <- ggplot_quad_fit(resultsdf = models_fdo$data_lookup,
+                        results = models_fdo$models,
+                        model_name = "all",
+                        flow_col = "Flow",
+                        value_col = "OrgWtMean"))
+#Optimal flow ranges & model formulas
+foSUM_range <- extract_model_coefficients(models_fdo$models)
+foSUM_range %>% 
+  dplyr::select(model_name, fit_stat) %>% 
+  distinct() %>% 
+  mutate(fit_stat = round(fit_stat, 4)) %>% 
+  arrange(model_name) %>%
+  print(n=75)
+#
+#
+#
+#
+#  By Sections:
+## 7, 14, 21, 28 day flow vs monthly sedimentation
+models_fon <- fit_flow_turb_models(flow_data = flow_data, 
+                                      associated_data = sedi_pos_data,
+                                      flow_col = "Flow",
+                                      other_col = "OrgWtMean")
+#
+#Plot models 
+(p11 <- ggplot_quad_fit(resultsdf = models_fon$data_lookup,
+                        results = models_fon$models,
+                        model_name = "all",
+                        flow_col = "Flow",
+                        value_col = "OrgWtMean"))
+#Optimal flow ranges & model formulas
+foSUM_n_range <- extract_model_coefficients(models_fon$models)
+foSUM_n_range %>% 
+  dplyr::select(model_name, fit_stat) %>% 
+  distinct() %>% 
+  mutate(fit_stat = round(fit_stat, 4)) %>% 
+  arrange(model_name) %>%
+  print(n= 25)
+#
+#
+#
+#
+#
+#
+#
+### Total flow vs percent organic
+# 
+#  By Stations:
+## 7, 14, 21, 28 day flow vs monthly organic weight
+models_fdp <- fit_flow_turb_models(flow_data = flow_data, 
+                                      associated_data = sedi_data,
+                                      flow_col = "Flow",
+                                      other_col = "PctOrganicMean")
+#
+##Plot models 
+(p12 <- ggplot_quad_fit(resultsdf = models_fdp$data_lookup,
+                        results = models_fdp$models,
+                        model_name = "all",
+                        flow_col = "Flow",
+                        value_col = "PctOrganicMean"))
+#Optimal flow ranges & model formulas
+foPSUM_range <- extract_model_coefficients(models_fdp$models)
+foPSUM_range %>% 
+  dplyr::select(model_name, fit_stat) %>% 
+  distinct() %>% 
+  mutate(fit_stat = round(fit_stat, 4)) %>% 
+  arrange(model_name) %>%
+  print(n=75)
+#
+#
+#
+#  By Sections:
+## 7, 14, 21, 28 day flow vs monthly sedimentation
+models_fPn <- fit_flow_turb_models(flow_data = flow_data, 
+                                      associated_data = sedi_pos_data,
+                                      flow_col = "Flow",
+                                      other_col = "PctOrganicMean")
+#
+#Plot models 
+(p13 <- ggplot_quad_fit(resultsdf = models_fPn$data_lookup,
+                        results = models_fPn$models,
+                        model_name = "all",
+                        flow_col = "Flow",
+                        value_col = "PctOrganicMean"))
+#Optimal flow ranges & model formulas
+fPSUM_range <- extract_model_coefficients(models_fPn$models)
+fPSUM_range %>% 
+  dplyr::select(model_name, fit_stat) %>% 
+  distinct() %>% 
+  mutate(fit_stat = round(fit_stat, 4)) %>% 
+  arrange(model_name) %>%
+  print(n= 25)
 #
 #
 #
@@ -1801,7 +2215,7 @@ models_fs_md <- filter_models(models_fs_md, c("LWL20_S41", "LWL20_South", "LWL19
 if(runANDsavePlots == "Y"){
   # Save combined plot:
   ggsave(
-    filename = paste0("PBC/Output/Flow/Flow_salinity_MEANdaily_curves_",Sys.Date(),".png"),
+    filename = paste0("../PBC/Output/Flow/Flow_salinity_MEANdaily_curves_",Sys.Date(),".png"),
     plot = p, width = 9, height = 5, units = "in", dpi = 300)
   #
   # Save indivudal plots:
@@ -1819,7 +2233,7 @@ if(runANDsavePlots == "Y"){
            y = "Salinity")
     
     ggsave(
-      filename = paste0("PBC/Output/Flow/Individual/Flow_salinity_MEANdaily_",m_name,"_",Sys.Date(),".png"),
+      filename = paste0("../PBC/Output/Flow/Individual/Flow_salinity_MEANdaily_",m_name,"_",Sys.Date(),".png"),
       plot = plot0, width = 9, height = 5, units = "in", dpi = 300)
   }
 } else {
@@ -1829,9 +2243,10 @@ if(runANDsavePlots == "Y"){
 #Optimal flow ranges & model formulas
 fs_mdaily_range <- rbind(
   flow_at_salinity_hyp2(models_fs_md$models, 10, models_fs_md$data_lookup) %>% mutate(Sal = "min", Flow = "max"), 
-  flow_at_salinity_hyp2(models_fs_md$models, 25, models_fs_md$data_lookup) %>% mutate(Sal = "max", Flow = "min")) %>%
+  flow_at_salinity_hyp2(models_fs_md$models, 20, models_fs_md$data_lookup) %>% mutate(Sal = "max", Flow = "min")) %>%
   left_join(
-    extract_model_coefficients(models_fs_md$models))
+    extract_model_coefficients(models_fs_md$models) %>% 
+      rename("salinity_station" = other_station))
 #
 fs_mdaily_range %>% 
   dplyr::select(salinity_station, flow_station, Sal, Flow, flow_at_target) %>% distinct()
@@ -1866,7 +2281,7 @@ models_fs_md7 <- filter_models(models_fs_md7, c("LWL20_Mean7South", "LWL20_Mean1
 #
 if(runANDsavePlots == "Y"){
   ggsave(
-    filename = paste0("PBC/Output/Flow/Flow_MEANsalinity_7d_14d_curves_",Sys.Date(),".png"),
+    filename = paste0("../PBC/Output/Flow/Flow_MEANsalinity_7d_14d_curves_",Sys.Date(),".png"),
     plot = p2, width = 9, height = 5, units = "in", dpi = 300)
   #
   for (m_name in names(models_fs_md7$models)) {
@@ -1881,7 +2296,7 @@ if(runANDsavePlots == "Y"){
       labs(x = "Flow (cfs)",
            y = "Salinity")
     ggsave(
-      filename = paste0("PBC/Output/Flow/Individual/Flow_MEANsalinity_",m_name,"_",Sys.Date(),".png"),
+      filename = paste0("../PBC/Output/Flow/Individual/Flow_MEANsalinity_",m_name,"_",Sys.Date(),".png"),
       plot = plot0, width = 9, height = 5, units = "in", dpi = 300)
   }
 } else {
@@ -1891,9 +2306,10 @@ if(runANDsavePlots == "Y"){
 #Optimal flow ranges & model formulas
 fs_m714_range <- rbind(
   flow_at_salinity_hyp2(models_fs_md7$models, 10, models_fs_md7$data_lookup) %>% mutate(Sal = "min", Flow = "max"), 
-  flow_at_salinity_hyp2(models_fs_md7$models, 25, models_fs_md7$data_lookup) %>% mutate(Sal = "max", Flow = "min")) %>%
+  flow_at_salinity_hyp2(models_fs_md7$models, 20, models_fs_md7$data_lookup) %>% mutate(Sal = "max", Flow = "min")) %>%
   left_join(
-    extract_model_coefficients(models_fs_md7$models))
+    extract_model_coefficients(models_fs_md7$models) %>% 
+      rename("salinity_station" = other_station))
 #
 fs_m714_range %>% 
   dplyr::select(salinity_station, flow_station, Sal, Flow, flow_at_target) %>% distinct()
@@ -1908,7 +2324,7 @@ fs_m714_range %>%
 ##
 #
 #
-## Monthly mean flow vs monthly salinity
+## Monthly mean flow vs monthly salinity - SALINTY FLOW CURVE
 flow_mtm <- Flow_mean_df %>% 
   dplyr::select(Analysis_Date, Estuary, S155_Flow, S41_Flow, S44_Flow, North_Flow, South_Flow) %>%
   pivot_longer(cols = c(S155_Flow, S41_Flow, S44_Flow, North_Flow, South_Flow), names_to = c("Station", ".value"), names_pattern = "(.*)_(.*)") %>%
@@ -1938,7 +2354,7 @@ models_fs_mm <- filter_models(models_fs_mm, c("LW-R4_S44", "LWL19_S155","LWL20_S
 #
 if(runANDsavePlots == "Y"){
   ggsave(
-    filename = paste0("PBC/Output/Flow/Flow_MEANsalinity_monthly_curves_",Sys.Date(),".png"),
+    filename = paste0("../PBC/Output/Flow/Flow_MEANsalinity_monthly_curves_",Sys.Date(),".png"),
     plot = p3, width = 9, height = 5, units = "in", dpi = 300)
   #
   for (m_name in names(models_fs_mm$models)) {
@@ -1953,7 +2369,7 @@ if(runANDsavePlots == "Y"){
       labs(x = "Flow (cfs)",
            y = "Salinity")
     ggsave(
-      filename = paste0("PBC/Output/Flow/Individual/Flow_MEANsalinity_monthly_",m_name,"_",Sys.Date(),".png"),
+      filename = paste0("../PBC/Output/Flow/Individual/Flow_MEANsalinity_monthly_",m_name,"_",Sys.Date(),".png"),
       plot = plot0, width = 9, height = 5, units = "in", dpi = 300)
   }
 } else {
@@ -1963,7 +2379,7 @@ if(runANDsavePlots == "Y"){
 #Optimal flow ranges & model formulas
 fs_mm_range <- rbind(
   flow_at_salinity_hyp2(models_fs_mm$models, 10, models_fs_mm$data_lookup) %>% mutate(Sal = "min", Flow = "max"), 
-  flow_at_salinity_hyp2(models_fs_mm$models, 25, models_fs_mm$data_lookup) %>% mutate(Sal = "max", Flow = "min")) %>%
+  flow_at_salinity_hyp2(models_fs_mm$models, 20, models_fs_mm$data_lookup) %>% mutate(Sal = "max", Flow = "min")) %>%
   left_join(
     extract_model_coefficients(models_fs_mm$models))
 #
@@ -1986,6 +2402,33 @@ fs_mm_range %>%
 wb <- createWorkbook()
 
 # Add each data frame to its own worksheet
+
+#Summmary data
+addWorksheet(wb, "Sal_summ")
+writeData(wb, "Sal_summ", Sal_summ)
+
+addWorksheet(wb, "Turb_summ")
+writeData(wb, "Turb_summ", Turb_summ)
+
+addWorksheet(wb, "Sedi_summ")
+writeData(wb, "Sedi_summ", Sedi_summ)
+
+addWorksheet(wb, "OrgW_summ")
+writeData(wb, "OrgW_summ", OrgW_summ)
+
+addWorksheet(wb, "OrgP_summ")
+writeData(wb, "OrgP_summ", OrgP_summ)
+
+addWorksheet(wb, "Sedi_df")
+writeData(wb, "Sedi_df", SediDF_sta)
+
+# BEST FLOW (only North and South comps)
+addWorksheet(wb, "F_sal_7d14dB")
+writeData(wb, "F_sal_7d14dB", fs_714_range_best)
+
+addWorksheet(wb, "F_sal_monthlyB")
+writeData(wb, "F_sal_monthlyB", fs_m_range_best)
+
 # MEAN FLOW
 addWorksheet(wb, "MF_sal_daily")
 writeData(wb, "MF_sal_daily", fs_mdaily_range)
@@ -2029,6 +2472,30 @@ writeData(wb, "F_orwt_sta", fo_s_range)
 
 addWorksheet(wb, "F_orwt_sec")
 writeData(wb, "F_orwt_sec", fo_n_range)
+
+addWorksheet(wb, "F_orpt_sta")
+writeData(wb, "F_orpt_sta", foP_s_range)
+
+addWorksheet(wb, "F_orpt_sec")
+writeData(wb, "F_orpt_sec", fP_n_range)
+
+addWorksheet(wb, "F_sediSUM_sta")
+writeData(wb, "F_sediSUM_sta", fSUM_range)
+
+addWorksheet(wb, "F_sediSUM_sec")
+writeData(wb, "F_sediSUM_sec", fSUM_n_range)
+
+addWorksheet(wb, "F_orwtSUM_sta")
+writeData(wb, "F_orwtSUM_sta", foSUM_range)
+
+addWorksheet(wb, "F_orwtSUM_sec")
+writeData(wb, "F_orwtSUM_sec", foSUM_n_range)
+
+addWorksheet(wb, "F_orptSUM_sta")
+writeData(wb, "F_orptSUM_sta", foPSUM_range)
+
+addWorksheet(wb, "F_orptSUM_sec")
+writeData(wb, "F_orptSUM_sec", fPSUM_range)
 
 # Save workbook
 saveWorkbook(

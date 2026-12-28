@@ -17,6 +17,14 @@ knit: (function(inputFile, encoding) {
       })
 ---
 
+<!-- This file is prelim to Final_analyses. Use this file to determine models of best fit. Knit file to run and compare models for each data type.
+
+## Model fit:
+   If NB but no random - lme4::glm.nb
+   If NB with random - MASS::glmer.nb
+   If Repeated - glmmTMB::glmmTMB(model + ar1(), family = nbinom2) - No F statistic. Use Wald X2
+-->
+
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
 #
@@ -34,7 +42,7 @@ pacman::p_load(odbc, DBI, dbplyr,
   tidyverse, dplyr,  stringr, #DF manipulation
   DT, openxlsx, readxl,        #Excel
   lubridate, zoo,         #Dates
-  glmmTMB, purrr, emmeans, car, broom, multcomp, #Analyses
+  glmmTMB, purrr, emmeans, car, broom, multcomp, stats,#Analyses
   knitr, kableExtra, scales, gt, gtExtras,
   install = TRUE)
 #
@@ -52,6 +60,15 @@ dists_Sal <- list(
   Gamma = gamma,
   Logn = lognormal
 )
+#
+# Sediment data
+Sedi_Sites <- c("LW-L", "LW-R")
+Sedi_order <- c("LWL1", "LWL2", "LWL3", "LWR2", "LWR3", "LWR4")
+Positions <- c("North", "South")
+NorthStations <- c("LWR4", "LWL1", "LWL2")#c("0312", "0235", "0236")
+SouthStations <- c("LWR2", "LWR3", "LWL3")#c("0240", "0241", "0237")
+#
+#
 #
 #
 ```
@@ -219,14 +236,16 @@ Counts_df <- readWorkbook("../Data/CERP_PBC_Raw_Data.xlsx", sheet = 'SrvyCounts'
     Live = NumLive * 4,
     Dead = NumDead * 4,
     Total = case_when(grepl("Spring|Fall", Survey) ~ Live+Dead, TRUE ~ NA),
-    SurvCode = as.factor(case_when(
+    SurvCode = factor(case_when(
       Survey == "Spring 2024" ~ 1,
       Survey == "Fall 2024" ~ 2,
       Survey == "Spring 2025" ~ 3,
       Survey == "Fall 2025" ~ 4,
       Survey == "Spring 2026" ~ 5,
       Survey == "Fall 2026" ~ 6,
-      TRUE ~ NA))) %>%
+      TRUE ~ NA_real_),
+      levels = 1:6,
+    ordered = TRUE)) %>%
   # Convert LWR stations to match levels
   mutate(Station = case_when(Site == "LW-R" ~ Station-1,
                              TRUE ~ Station)) %>%
@@ -249,14 +268,16 @@ SH_df <- readWorkbook("../Data/CERP_PBC_Raw_Data.xlsx", sheet = 'SrvySHs', detec
   mutate(across(ShellHeight, ~ replace_na(.x, -999))) %>%
   # Filter to CERP sites
   filter(Site %in% Estuary_code) %>%
-  mutate(SurvCode = as.factor(case_when(
+  mutate(SurvCode = factor(case_when(
     Survey == "Spring 2024" ~ 1,
       Survey == "Fall 2024" ~ 2,
       Survey == "Spring 2025" ~ 3,
       Survey == "Fall 2025" ~ 4,
       Survey == "Spring 2026" ~ 5,
       Survey == "Fall 2026" ~ 6,
-    TRUE ~ NA_real_))) %>%
+    TRUE ~ NA_real_),
+      levels = 1:6,
+    ordered = TRUE)) %>%
   # Convert LWR stations to match levels
   mutate(Station = case_when(Site == "LW-R" ~ Station-1,
                              TRUE ~ Station)) %>%
@@ -301,9 +322,10 @@ Rcrt_df <- readWorkbook("../Data/CERP_PBC_Raw_Data.xlsx", sheet = 'Rcrt', detect
                              TRUE ~ Station)) %>%
     droplevels() %>%
   # Remove spat for top and bottom shells
-  mutate(Bottom = case_when(grepl("SL|LX", Site) & Shell %in% c(1, 6, 7, 12) ~ NA_real_, 
+  mutate(Bottom = case_when(grepl("SL|LX|LW-L|LW-R", Site) & Shell %in% c(1, 6, 7, 12) ~ NA_real_, 
                             Site %in% c("CR-E", "CR-W") & Shell %in% c(1, 12) ~ NA_real_, 
                             TRUE ~ NumBottom)) %>%
+  mutate(Bottom = na_if(Bottom, -999)) %>%
   mutate(BottomMonth = Bottom/(DaysDeployed/28)) %>%
   mutate(across(c(Site, Station, Rep, Shell), as.factor)) %>%
   arrange(RetDate)
@@ -337,10 +359,22 @@ Sedi_df <- readWorkbook("../Data/CERP_PBC_Raw_Data.xlsx", sheet = 'Sediment', de
   # Convert LWR stations to match levels
   mutate(Station = as.numeric(substr(StationName, nchar(StationName), nchar(StationName)))) %>%
   mutate(Station = case_when(Site == "LW-R" ~ Station-1,
-                             TRUE ~ Station)) %>%
+                             TRUE ~ Station),
+          Position = case_when(StationName %in% NorthStations ~ "North",
+                               StationName %in% SouthStations ~ "South",
+                               TRUE ~ NA)) %>%
+  mutate(TotalDW = na_if(TotalDW, -999),
+         OrganicWeight = na_if(OrganicWeight, -999),
+         PctOrganic = na_if(PctOrganic, -999)) %>%
     droplevels() %>%
+  #Standardize to 28day month and Pct> Proportions
+    mutate(DWMonth = TotalDW/(DaysDeployed/28),
+           OWMonth = OrganicWeight/(DaysDeployed/28),
+           OrgPrev = PctOrganic/100) %>%
+  # Correct negative values
+  mutate(across(c(DWMonth, OWMonth, OrgPrev), ~ pmax(.x, 0))) %>%
   mutate(across(c(Site, StationName), as.factor)) %>%
-  arrange(RetDate)
+  arrange(RetDate, StationName)
 #
 #
 ## FLOW
@@ -361,6 +395,7 @@ flow_list_long <- imap(flow_list, ~
     )
 )
 flow_df <- bind_rows(flow_list_long) %>%
+    filter(Analysis_Date >= Start_date & Analysis_Date <= End_date) %>%
   mutate(Year = format(Analysis_Date, format = "%Y"),
          AnalysisDate = as.factor(update(Analysis_Date, mday = 15)),
          time = as.factor(AnalysisDate)) %>%
@@ -446,8 +481,10 @@ Sal_best_aic <- min(Sal_model_summary$ChiSq_df, na.rm = TRUE)
 Sal_comparison_table <- Sal_model_summary %>%
   mutate(
     Target = if_else(ChiSq_df == Sal_best_aic, 1, 0),
-    Difference = round(ChiSq_df - Sal_best_aic, 2)) %>%
-  dplyr::select(Factors, Dist, AIC, ChiSq_df, Target, Difference) %>%
+    Difference = round(ChiSq_df - Sal_best_aic, 2),
+    Test = case_when(Factors == "No Random"  ~ abs(ChiSq_df-1), 
+                     TRUE ~ abs(ChiSq_df-0))) %>%
+  dplyr::select(Factors, Dist, AIC, ChiSq_df, Test, Target, Difference) %>%
   arrange(Factors, Dist)
 #
 Sal_comparison_table %>% gt() %>% 
@@ -502,7 +539,7 @@ FlowSum_results <- cross_df(list(
   mutate(
     fit = pmap(
   list(dist_name, dist_family, rand_name, rand_string),
-  ~ fit_model("LWSum ~ Analysis_Date", ..1, ..2, ..3, ..4, Flow2)
+  ~ fit_model("LWSum ~ Year", ..1, ..2, ..3, ..4, Flow2) #Use factor column
 )
   ) %>%
   mutate(
@@ -534,11 +571,92 @@ FlowSum_best_aic <- min(FlowSum_model_summary$ChiSq_df, na.rm = TRUE)
 FlowSum_comparison_table <- FlowSum_model_summary %>%
   mutate(
     Target = if_else(ChiSq_df == FlowSum_best_aic, 1, 0),
-    Difference = round(ChiSq_df - FlowSum_best_aic, 2)) %>%
-  dplyr::select(Factors, Dist, AIC, ChiSq_df, Target, Difference) %>%
+    Difference = round(ChiSq_df - FlowSum_best_aic, 2),
+    Test = case_when(Factors == "No Random"  ~ abs(ChiSq_df-1), 
+                     TRUE ~ abs(ChiSq_df-0))) %>%
+  dplyr::select(Factors, Dist, AIC, ChiSq_df, Test, Target, Difference) %>%
   arrange(Factors, Dist)
 #
 FlowSum_comparison_table %>% gt() %>% 
+  tab_header(title = "Flow") %>% 
+  cols_align(align = c("center"), columns = everything())
+#
+#
+#
+cat("<br><br><br>")
+#
+#
+#
+#
+## Comparisons just for S155/C51
+Flow3 <- flow_df %>% 
+  filter(Station == "S155_Flow") %>%
+  pivot_wider(names_from = Station, values_from = Flow) %>%
+  arrange(Year, Site, AnalysisDate, time)
+#
+cat("<br>*S155 Flow data:*<br>
+    Data checks:<br>")
+cat("<br>")
+unique(Flow3[, c("AnalysisDate", "time")]) %>% 
+  gt()
+#
+cat("<br><br>")
+#
+# random structure formulas
+rand_structs_S <- list(
+  none = ~ 0)
+#
+## Run all combinations to test
+FlowSum155_results <- cross_df(list(
+  dist_name = names(dists_Sal),
+  rand_name = names(rand_structs_S)
+)) %>%
+  mutate(
+    dist_family = map(dist_name, ~ dists_Sal[[.x]]),
+    rand_string = rand_structs_S[rand_name]
+  ) %>%
+  mutate(
+    fit = pmap(
+  list(dist_name, dist_family, rand_name, rand_string),
+  ~ fit_model("S155_Flow ~ Year", ..1, ..2, ..3, ..4, Flow3) #Use factor column
+)
+  ) %>%
+  mutate(
+    chisq = map_dbl(fit, ~ .x$statistic),
+    df = map_dbl(fit, ~ .x$df),
+    p_val = map_dbl(fit, ~ .x$p.value)
+  )
+#
+FlowSum155_model_summary <- FlowSum155_results %>%
+  mutate(
+    AIC = map_dbl(fit, ~ .x$AIC),
+    BIC = map_dbl(fit, ~ .x$BIC),
+    logLik = map_dbl(fit, ~ .x$logLik)
+  ) %>%
+  mutate(
+    Factors = case_when(
+      rand_name == "both" ~ "2 Random",
+      rand_name == "station" ~ "Site Random",
+      rand_name == "ar1" ~ "Repeated",
+      rand_name == "none" ~ "No Random"
+    ),
+    Dist = dist_name) %>%
+  dplyr::select(Factors, Dist, AIC, BIC, logLik, chisq, df, p_val, rand_name) %>%
+  mutate(ChiSq_df = chisq/df) %>%
+  # Arrange in increasing AIC (decreasing model ranking)
+  arrange(ChiSq_df)
+#
+FlowSum155_best_aic <- min(FlowSum155_model_summary$ChiSq_df, na.rm = TRUE)
+FlowSum155_comparison_table <- FlowSum155_model_summary %>%
+  mutate(
+    Target = if_else(ChiSq_df == FlowSum155_best_aic, 1, 0),
+    Difference = round(ChiSq_df - FlowSum155_best_aic, 2),
+    Test = case_when(Factors == "No Random"  ~ abs(ChiSq_df-1), 
+                     TRUE ~ abs(ChiSq_df-0))) %>%
+  dplyr::select(Factors, Dist, AIC, ChiSq_df, Test, Target, Difference) %>%
+  arrange(Factors, Dist)
+#
+FlowSum155_comparison_table %>% gt() %>% 
   tab_header(title = "Flow") %>% 
   cols_align(align = c("center"), columns = everything())
 #
@@ -630,8 +748,10 @@ Live_best_aic <- min(Live_model_summary$ChiSq_df, na.rm = TRUE)
 Live_comparison_table <- Live_model_summary %>%
   mutate(
     Target = if_else(ChiSq_df == Live_best_aic, 1, 0),
-    Difference = round(ChiSq_df - Live_best_aic, 2)) %>%
-  dplyr::select(Factors, Dist, AIC, ChiSq_df, Target, Difference) %>%
+    Difference = round(ChiSq_df - Live_best_aic, 2),
+    Test = case_when(Factors == "No Random"  ~ abs(ChiSq_df-1), 
+                     TRUE ~ abs(ChiSq_df-0))) %>%
+  dplyr::select(Factors, Dist, AIC, ChiSq_df, Test, Target, Difference) %>%
   arrange(Factors, Dist)
 #
 Live_comparison_table %>% gt() %>% 
@@ -688,8 +808,10 @@ Dead_best_aic <- min(Dead_model_summary$ChiSq_df, na.rm = TRUE)
 Dead_comparison_table <- Dead_model_summary %>%
   mutate(
     Target = if_else(ChiSq_df == Dead_best_aic, 1, 0),
-    Difference = round(ChiSq_df - Dead_best_aic, 2)) %>%
-  dplyr::select(Factors, Dist, AIC, ChiSq_df, Target, Difference) %>%
+    Difference = round(ChiSq_df - Dead_best_aic, 2),
+    Test = case_when(Factors == "No Random"  ~ abs(ChiSq_df-1), 
+                     TRUE ~ abs(ChiSq_df-0))) %>%
+  dplyr::select(Factors, Dist, AIC, ChiSq_df, Test, Target, Difference) %>%
   arrange(Factors, Dist)
 #
 Dead_comparison_table %>% gt() %>% 
@@ -881,8 +1003,10 @@ DInt_best_aic <- min(DInt_model_summary$ChiSq_df, na.rm = TRUE)
 DInt_comparison_table <- DInt_model_summary %>%
   mutate(
     Target = if_else(ChiSq_df == DInt_best_aic, 1, 0),
-    Difference = round(ChiSq_df - DInt_best_aic, 2)) %>%
-  dplyr::select(Factors, Dist, AIC, ChiSq_df, Target, Difference) %>%
+    Difference = round(ChiSq_df - DInt_best_aic, 2),
+    Test = case_when(Factors == "No Random"  ~ abs(ChiSq_df-1), 
+                     TRUE ~ abs(ChiSq_df-0))) %>%
+  dplyr::select(Factors, Dist, AIC, ChiSq_df, Test, Target, Difference) %>%
   arrange(Factors, Dist)
 #
 DInt_comparison_table %>% gt() %>% 
@@ -939,8 +1063,10 @@ DPre_best_aic <- min(DPre_model_summary$ChiSq_df, na.rm = TRUE)
 DPre_comparison_table <- DPre_model_summary %>%
   mutate(
     Target = if_else(ChiSq_df == DPre_best_aic, 1, 0),
-    Difference = round(ChiSq_df - DPre_best_aic, 2)) %>%
-  dplyr::select(Factors, Dist, AIC, ChiSq_df, Target, Difference) %>%
+    Difference = round(ChiSq_df - DPre_best_aic, 2),
+    Test = case_when(Factors == "No Random"  ~ abs(ChiSq_df-1), 
+                     TRUE ~ abs(ChiSq_df-0))) %>%
+  dplyr::select(Factors, Dist, AIC, ChiSq_df, Test, Target, Difference) %>%
   arrange(Factors, Dist)
 #
 DPre_comparison_table %>% gt() %>% 
@@ -1030,12 +1156,619 @@ Rcrt_best_aic <- min(Rcrt_model_summary$ChiSq_df, na.rm = TRUE)
 Rcrt_comparison_table <- Rcrt_model_summary %>%
   mutate(
     Target = if_else(ChiSq_df == Rcrt_best_aic, 1, 0),
-    Difference = round(ChiSq_df - Rcrt_best_aic, 2)) %>%
-  dplyr::select(Factors, Dist, AIC, ChiSq_df, Target, Difference) %>%
+    Difference = round(ChiSq_df - Rcrt_best_aic, 2),
+    Test = case_when(Factors == "No Random"  ~ abs(ChiSq_df-1), 
+                     TRUE ~ abs(ChiSq_df-0))) %>%
+  dplyr::select(Factors, Dist, AIC, ChiSq_df, Test, Target, Difference) %>%
   arrange(Factors, Dist)
 #
 Rcrt_comparison_table %>% gt() %>% 
   tab_header(title = "Recruitment") %>% 
+  cols_align(align = c("center"), columns = everything())
+#
+#
+#
+#
+```
+
+```{r Sedimentation analyses, results = 'asis'}
+#
+## Testing for differences between sites and months
+## Run all combinations of distributions and random statements, and select best option
+#
+# Sedimentation rate:
+# Remove missing observations and compare to original dataset
+Sedi2 <- Sedi_df %>% 
+  group_by(AnalysisDate, time, Site, Station, Rep) %>%
+  arrange(Site, Station, AnalysisDate, time)
+#
+Sedi3 <- Sedi2 %>%
+  ungroup() %>%
+  filter(complete.cases(dplyr::select(., DWMonth, Site, AnalysisDate, Station, time))) 
+#
+cat("<br><br>*Sediment data:*<br><br>")
+#
+Sedi2 %>% 
+   ungroup() %>%
+   count(Site, Station, AnalysisDate, name = "N_original") %>%
+  full_join(
+    Sedi3  %>%
+  count(Site, Station, AnalysisDate, name = "N_complete"),
+    by = c("Site", "Station", "AnalysisDate")) %>%
+  mutate(
+    N_original = coalesce(N_original, 0L),
+    N_complete = coalesce(N_complete, 0L),
+    N_removed = N_original - N_complete) %>%
+  group_by(Site, Station) %>%
+  summarise(
+    Original = sum(N_original),
+    Complete = sum(N_complete),
+    Removed = sum(N_removed),
+    Percent_Removed = round(Removed / Original * 100, 1),
+    .groups = "drop") %>%
+   gt()
+#
+#
+cat("<br>Data checks (complete dataset):<br>")
+cat("<br>")
+unique(Sedi3[, c("AnalysisDate", "time")]) %>% 
+  ungroup() %>%
+  distinct(AnalysisDate, time) %>%
+  mutate(
+    AnalysisDate = as.Date(as.character(AnalysisDate)),
+    time = as.character(time)
+  ) %>%
+  arrange(AnalysisDate) %>%
+  gt()
+Sedi3 %>%
+  group_by(Site, Station) %>%
+  summarise(
+    n_time = n_distinct(time),
+    n_dates = n_distinct(AnalysisDate),
+    times = paste(sort(unique(time)), collapse = ", "),
+    .groups = "drop"
+  ) %>% 
+  gt()
+#
+cat("<br><br>")
+# random structure formulas
+rand_structs_D <- list(
+  none = ~ 0,
+  station = ~ (1 | Site/Station),
+  ar1 = ~ ar1(time + 0 | Site:Station),
+  both = ~ (1 | Site/Station) + ar1(time + 0 | Site:Station)
+)
+#
+## Run all combinations to test Sedimentation amount
+Sedi_results <- cross_df(list(
+  dist_name = names(dists),
+  rand_name = names(rand_structs_D)
+)) %>%
+  mutate(
+    dist_family = map(dist_name, ~ dists[[.x]]),
+    rand_string = rand_structs_D[rand_name]
+  ) %>%
+  mutate(
+    fit = pmap(
+  list(dist_name, dist_family, rand_name, rand_string),
+  ~ fit_model("DWMonth ~ Site * AnalysisDate", ..1, ..2, ..3, ..4, Sedi3)
+)
+  ) %>%
+  mutate(
+    chisq = map_dbl(fit, ~ .x$statistic),
+    df = map_dbl(fit, ~ .x$df),
+    p_val = map_dbl(fit, ~ .x$p.value)
+  )
+#
+Sedi_model_summary <- Sedi_results %>%
+  mutate(
+    AIC = map_dbl(fit, ~ .x$AIC),
+    BIC = map_dbl(fit, ~ .x$BIC),
+    logLik = map_dbl(fit, ~ .x$logLik)
+  ) %>%
+  mutate(
+    Factors = case_when(
+      rand_name == "both" ~ "2 Random",
+      rand_name == "station" ~ "Site Random",
+      rand_name == "ar1" ~ "Repeated",
+      rand_name == "none" ~ "No Random"
+    ),
+    Dist = dist_name) %>%
+  dplyr::select(Factors, Dist, AIC, BIC, logLik, chisq, df, p_val, rand_name) %>%
+  mutate(ChiSq_df = chisq/df) %>%
+  # Arrange in increasing AIC (decreasing model ranking)
+  arrange(ChiSq_df)
+#
+Sedi_best_aic <- min(Sedi_model_summary$ChiSq_df, na.rm = TRUE)
+Sedi_comparison_table <- Sedi_model_summary %>%
+  mutate(
+    Target = if_else(ChiSq_df == Sedi_best_aic, 1, 0),
+    Difference = round(ChiSq_df - Sedi_best_aic, 2),
+    Test = case_when(Factors == "No Random"  ~ abs(ChiSq_df-1), 
+                     TRUE ~ abs(ChiSq_df-0))) %>%
+  dplyr::select(Factors, Dist, AIC, ChiSq_df, Test, Target, Difference) %>%
+  arrange(Factors, Dist)
+#
+Sedi_comparison_table %>% gt() %>% 
+  tab_header(title = "Sedimentation") %>% 
+  cols_align(align = c("center"), columns = everything())
+#
+#
+#
+#
+# Organic weight:
+#
+Sedi4 <- Sedi2 %>%
+  ungroup() %>%
+  filter(complete.cases(dplyr::select(., OWMonth, Site, AnalysisDate, Station, time))) 
+#
+#
+cat("<br><br>")
+ cat("<br><br>")
+ cat("<br>*Organic weight data:*<br>
+    Data checks (complete dataset):<br>")
+cat("<br>")
+unique(Sedi4[, c("AnalysisDate", "time")]) %>% 
+  ungroup() %>%
+  distinct(AnalysisDate, time) %>%
+  mutate(
+    AnalysisDate = as.Date(as.character(AnalysisDate)),
+    time = as.character(time)
+  ) %>%
+  arrange(AnalysisDate) %>%
+  gt()
+Sedi4 %>%
+  group_by(Site, Station) %>%
+  summarise(
+    n_time = n_distinct(time),
+    n_dates = n_distinct(AnalysisDate),
+    times = paste(sort(unique(time)), collapse = ", "),
+    .groups = "drop"
+  ) %>% 
+  gt()
+ #
+cat("<br><br>")
+ Sedi2 %>% 
+   ungroup() %>%
+   count(Site, Station, AnalysisDate, name = "N_original") %>%
+  full_join(
+    Sedi4  %>%
+  count(Site, Station, AnalysisDate, name = "N_complete"),
+    by = c("Site", "Station", "AnalysisDate")) %>%
+  mutate(
+    N_original = coalesce(N_original, 0L),
+    N_complete = coalesce(N_complete, 0L),
+    N_removed = N_original - N_complete) %>%
+  group_by(Site, Station) %>%
+  summarise(
+    Original = sum(N_original),
+    Complete = sum(N_complete),
+    Removed = sum(N_removed),
+    Percent_Removed = round(Removed / Original * 100, 1),
+    .groups = "drop") %>%
+   gt()
+ #
+cat("<br><br>")
+# random structure formulas
+rand_structs_D <- list(
+  none = ~ 0,
+  station = ~ (1 | Site/Station),
+  ar1 = ~ ar1(time + 0 | Site:Station),
+  both = ~ (1 | Site/Station) + ar1(time + 0 | Site:Station)
+)
+#
+## Run all combinations to test Sedimentation amount
+Orwt_results <- cross_df(list(
+  dist_name = names(dists),
+  rand_name = names(rand_structs_D)
+)) %>%
+  mutate(
+    dist_family = map(dist_name, ~ dists[[.x]]),
+    rand_string = rand_structs_D[rand_name]
+  ) %>%
+  mutate(
+    fit = pmap(
+  list(dist_name, dist_family, rand_name, rand_string),
+  ~ fit_model("OWMonth ~ Site * AnalysisDate", ..1, ..2, ..3, ..4, Sedi4)
+)
+  ) %>%
+  mutate(
+    chisq = map_dbl(fit, ~ .x$statistic),
+    df = map_dbl(fit, ~ .x$df),
+    p_val = map_dbl(fit, ~ .x$p.value)
+  )
+#
+Orwt_model_summary <- Orwt_results %>%
+  mutate(
+    AIC = map_dbl(fit, ~ .x$AIC),
+    BIC = map_dbl(fit, ~ .x$BIC),
+    logLik = map_dbl(fit, ~ .x$logLik)
+  ) %>%
+  mutate(
+    Factors = case_when(
+      rand_name == "both" ~ "2 Random",
+      rand_name == "station" ~ "Site Random",
+      rand_name == "ar1" ~ "Repeated",
+      rand_name == "none" ~ "No Random"
+    ),
+    Dist = dist_name) %>%
+  dplyr::select(Factors, Dist, AIC, BIC, logLik, chisq, df, p_val, rand_name) %>%
+  mutate(ChiSq_df = chisq/df) %>%
+  # Arrange in increasing AIC (decreasing model ranking)
+  arrange(ChiSq_df)
+#
+Orwt_best_aic <- min(Orwt_model_summary$ChiSq_df, na.rm = TRUE)
+Orwt_comparison_table <- Orwt_model_summary %>%
+  mutate(
+    Target = if_else(ChiSq_df == Orwt_best_aic, 1, 0),
+    Difference = round(ChiSq_df - Orwt_best_aic, 2),
+    Test = case_when(Factors == "No Random"  ~ abs(ChiSq_df-1), 
+                     TRUE ~ abs(ChiSq_df-0))) %>%
+  dplyr::select(Factors, Dist, AIC, ChiSq_df, Test, Target, Difference) %>%
+  arrange(Factors, Dist)
+#
+Orwt_comparison_table %>% gt() %>% 
+  tab_header(title = "Organic Weight") %>% 
+  cols_align(align = c("center"), columns = everything())
+#
+#
+#
+#
+# Percent organic
+cat("<br><br>")
+PctO_results <- cross_df(list(
+  dist_name = "b",
+  rand_name = names(rand_structs_D)
+)) %>%
+  mutate(
+    dist_family = map(dist_name, ~ binomial),
+    rand_string = rand_structs_D[rand_name]
+  ) %>%
+  mutate(
+    fit = pmap(
+  list(dist_name, dist_family, rand_name, rand_string),
+  ~ fit_model("OrgPrev ~ Site * AnalysisDate", ..1, ..2, ..3, ..4, Sedi4)
+)
+  ) %>%
+  mutate(
+    chisq = map_dbl(fit, ~ .x$statistic),
+    df = map_dbl(fit, ~ .x$df),
+    p_val = map_dbl(fit, ~ .x$p.value)
+  )
+#
+PctO_model_summary <- PctO_results %>%
+  mutate(
+    AIC = map_dbl(fit, ~ .x$AIC),
+    BIC = map_dbl(fit, ~ .x$BIC),
+    logLik = map_dbl(fit, ~ .x$logLik)
+  ) %>%
+  mutate(
+    Factors = case_when(
+      rand_name == "both" ~ "2 Random",
+      rand_name == "station" ~ "Site Random",
+      rand_name == "ar1" ~ "Repeated",
+      rand_name == "none" ~ "No Random"
+    ),
+    Dist = dist_name
+  ) %>%
+  dplyr::select(Factors, Dist, AIC, BIC, logLik, chisq, df, p_val, rand_name) %>%
+  mutate(ChiSq_df = chisq/df) %>%
+  # Arrange in increasing AIC (decreasing model ranking)
+  arrange(ChiSq_df)
+#
+#
+PctO_best_aic <- min(PctO_model_summary$ChiSq_df, na.rm = TRUE)
+PctO_comparison_table <- PctO_model_summary %>%
+  mutate(
+    Target = if_else(ChiSq_df == PctO_best_aic, 1, 0),
+    Difference = round(ChiSq_df - PctO_best_aic, 2),
+    Test = case_when(Factors == "No Random"  ~ abs(ChiSq_df-1), 
+                     TRUE ~ abs(ChiSq_df-0))) %>%
+  dplyr::select(Factors, Dist, AIC, ChiSq_df, Test, Target, Difference) %>%
+  arrange(Factors, Dist)
+#
+PctO_comparison_table %>% gt() %>% 
+  tab_header(title = "Percent organic content") %>% 
+  cols_align(align = c("center"), columns = everything())
+#
+#
+#
+#
+```
+
+```{r Sedimentation position analyses, results = 'asis'}
+#
+## Testing for differences between sites and months
+## Run all combinations of distributions and random statements, and select best option
+#
+# Sedimentation rate:
+# Remove missing observations and compare to original dataset
+Sedi5 <- Sedi_df %>% 
+  group_by(AnalysisDate, time, Position, Station, Rep) %>%
+  arrange(Position, Station, AnalysisDate, time)
+#
+Sedi6 <- Sedi5 %>%
+  ungroup() %>%
+  filter(complete.cases(dplyr::select(., DWMonth, Position, AnalysisDate, Station, time))) 
+#
+cat("<br><br>*Sediment position data:*<br><br>")
+#
+Sedi5 %>% 
+   ungroup() %>%
+   count(Position, Station, AnalysisDate, name = "N_original") %>%
+  full_join(
+    Sedi3  %>%
+  count(Position, Station, AnalysisDate, name = "N_complete"),
+    by = c("Position", "Station", "AnalysisDate")) %>%
+  mutate(
+    N_original = coalesce(N_original, 0L),
+    N_complete = coalesce(N_complete, 0L),
+    N_removed = N_original - N_complete) %>%
+  group_by(Position, Station) %>%
+  summarise(
+    Original = sum(N_original),
+    Complete = sum(N_complete),
+    Removed = sum(N_removed),
+    Percent_Removed = round(Removed / Original * 100, 1),
+    .groups = "drop") %>%
+   gt()
+#
+#
+cat("<br>Data checks (complete dataset):<br>")
+cat("<br>")
+unique(Sedi6[, c("AnalysisDate", "time")]) %>% 
+  ungroup() %>%
+  distinct(AnalysisDate, time) %>%
+  mutate(
+    AnalysisDate = as.Date(as.character(AnalysisDate)),
+    time = as.character(time)
+  ) %>%
+  arrange(AnalysisDate) %>%
+  gt()
+Sedi6 %>%
+  group_by(Position, Station) %>%
+  summarise(
+    n_time = n_distinct(time),
+    n_dates = n_distinct(AnalysisDate),
+    times = paste(sort(unique(time)), collapse = ", "),
+    .groups = "drop"
+  ) %>% 
+  gt()
+#
+cat("<br><br>")
+# random structure formulas
+rand_structs_P <- list(
+  none = ~ 0,
+  station = ~ (1 | Position/Station),
+  ar1 = ~ ar1(time + 0 | Position:Station),
+  both = ~ (1 | Position/Station) + ar1(time + 0 | Position:Station)
+)
+#
+## Run all combinations to test Sedimentation amount
+SediP_results <- cross_df(list(
+  dist_name = names(dists),
+  rand_name = names(rand_structs_P)
+)) %>%
+  mutate(
+    dist_family = map(dist_name, ~ dists[[.x]]),
+    rand_string = rand_structs_P[rand_name]
+  ) %>%
+  mutate(
+    fit = pmap(
+  list(dist_name, dist_family, rand_name, rand_string),
+  ~ fit_model("DWMonth ~ Position * AnalysisDate", ..1, ..2, ..3, ..4, Sedi6)
+)
+  ) %>%
+  mutate(
+    chisq = map_dbl(fit, ~ .x$statistic),
+    df = map_dbl(fit, ~ .x$df),
+    p_val = map_dbl(fit, ~ .x$p.value)
+  )
+#
+SediP_model_summary <- SediP_results %>%
+  mutate(
+    AIC = map_dbl(fit, ~ .x$AIC),
+    BIC = map_dbl(fit, ~ .x$BIC),
+    logLik = map_dbl(fit, ~ .x$logLik)
+  ) %>%
+  mutate(
+    Factors = case_when(
+      rand_name == "both" ~ "2 Random",
+      rand_name == "station" ~ "Position Random",
+      rand_name == "ar1" ~ "Repeated",
+      rand_name == "none" ~ "No Random"
+    ),
+    Dist = dist_name) %>%
+  dplyr::select(Factors, Dist, AIC, BIC, logLik, chisq, df, p_val, rand_name) %>%
+  mutate(ChiSq_df = chisq/df) %>%
+  # Arrange in increasing AIC (decreasing model ranking)
+  arrange(ChiSq_df)
+#
+SediP_best_aic <- min(SediP_model_summary$ChiSq_df, na.rm = TRUE)
+SediP_comparison_table <- SediP_model_summary %>%
+  mutate(
+    Target = if_else(ChiSq_df == SediP_best_aic, 1, 0),
+    Difference = round(ChiSq_df - SediP_best_aic, 2),
+    Test = case_when(Factors == "No Random"  ~ abs(ChiSq_df-1), 
+                     TRUE ~ abs(ChiSq_df-0))) %>%
+  dplyr::select(Factors, Dist, AIC, ChiSq_df, Test, Target, Difference) %>%
+  arrange(Factors, Dist)
+#
+SediP_comparison_table %>% gt() %>% 
+  tab_header(title = "Sedimentation - Positions") %>% 
+  cols_align(align = c("center"), columns = everything())
+#
+#
+#
+#
+# Organic weight:
+#
+Sedi7 <- Sedi5 %>%
+  ungroup() %>%
+  filter(complete.cases(dplyr::select(., OWMonth, Position, AnalysisDate, Station, time))) 
+#
+#
+cat("<br><br>")
+ cat("<br><br>")
+ cat("<br>*Organic weight data:*<br>
+    Data checks (complete dataset):<br>")
+cat("<br>")
+unique(Sedi7[, c("AnalysisDate", "time")]) %>% 
+  ungroup() %>%
+  distinct(AnalysisDate, time) %>%
+  mutate(
+    AnalysisDate = as.Date(as.character(AnalysisDate)),
+    time = as.character(time)
+  ) %>%
+  arrange(AnalysisDate) %>%
+  gt()
+Sedi7 %>%
+  group_by(Position, Station) %>%
+  summarise(
+    n_time = n_distinct(time),
+    n_dates = n_distinct(AnalysisDate),
+    times = paste(sort(unique(time)), collapse = ", "),
+    .groups = "drop"
+  ) %>% 
+  gt()
+ #
+cat("<br><br>")
+ Sedi7 %>% 
+   ungroup() %>%
+   count(Position, Station, AnalysisDate, name = "N_original") %>%
+  full_join(
+    Sedi7  %>%
+  count(Position, Station, AnalysisDate, name = "N_complete"),
+    by = c("Position", "Station", "AnalysisDate")) %>%
+  mutate(
+    N_original = coalesce(N_original, 0L),
+    N_complete = coalesce(N_complete, 0L),
+    N_removed = N_original - N_complete) %>%
+  group_by(Position, Station) %>%
+  summarise(
+    Original = sum(N_original),
+    Complete = sum(N_complete),
+    Removed = sum(N_removed),
+    Percent_Removed = round(Removed / Original * 100, 1),
+    .groups = "drop") %>%
+   gt()
+ #
+cat("<br><br>")
+# random structure formulas
+rand_structs_P
+#
+## Run all combinations to test Sedimentation amount
+OrwtP_results <- cross_df(list(
+  dist_name = names(dists),
+  rand_name = names(rand_structs_P)
+)) %>%
+  mutate(
+    dist_family = map(dist_name, ~ dists[[.x]]),
+    rand_string = rand_structs_P[rand_name]
+  ) %>%
+  mutate(
+    fit = pmap(
+  list(dist_name, dist_family, rand_name, rand_string),
+  ~ fit_model("OWMonth ~ Position * AnalysisDate", ..1, ..2, ..3, ..4, Sedi7)
+)
+  ) %>%
+  mutate(
+    chisq = map_dbl(fit, ~ .x$statistic),
+    df = map_dbl(fit, ~ .x$df),
+    p_val = map_dbl(fit, ~ .x$p.value)
+  )
+#
+OrwtP_model_summary <- OrwtP_results %>%
+  mutate(
+    AIC = map_dbl(fit, ~ .x$AIC),
+    BIC = map_dbl(fit, ~ .x$BIC),
+    logLik = map_dbl(fit, ~ .x$logLik)
+  ) %>%
+  mutate(
+    Factors = case_when(
+      rand_name == "both" ~ "2 Random",
+      rand_name == "station" ~ "Position Random",
+      rand_name == "ar1" ~ "Repeated",
+      rand_name == "none" ~ "No Random"
+    ),
+    Dist = dist_name) %>%
+  dplyr::select(Factors, Dist, AIC, BIC, logLik, chisq, df, p_val, rand_name) %>%
+  mutate(ChiSq_df = chisq/df) %>%
+  # Arrange in increasing AIC (decreasing model ranking)
+  arrange(ChiSq_df)
+#
+OrwtP_best_aic <- min(OrwtP_model_summary$ChiSq_df, na.rm = TRUE)
+OrwtP_comparison_table <- OrwtP_model_summary %>%
+  mutate(
+    Target = if_else(ChiSq_df == OrwtP_best_aic, 1, 0),
+    Difference = round(ChiSq_df - OrwtP_best_aic, 2),
+    Test = case_when(Factors == "No Random"  ~ abs(ChiSq_df-1), 
+                     TRUE ~ abs(ChiSq_df-0))) %>%
+  dplyr::select(Factors, Dist, AIC, ChiSq_df, Test, Target, Difference) %>%
+  arrange(Factors, Dist)
+#
+OrwtP_comparison_table %>% gt() %>% 
+  tab_header(title = "Organic Weight - Positions") %>% 
+  cols_align(align = c("center"), columns = everything())
+#
+#
+#
+#
+# Percent organic
+cat("<br><br>")
+PctOP_results <- cross_df(list(
+  dist_name = "b",
+  rand_name = names(rand_structs_P)
+)) %>%
+  mutate(
+    dist_family = map(dist_name, ~ binomial),
+    rand_string = rand_structs_P[rand_name]
+  ) %>%
+  mutate(
+    fit = pmap(
+  list(dist_name, dist_family, rand_name, rand_string),
+  ~ fit_model("OrgPrev ~ Position * AnalysisDate", ..1, ..2, ..3, ..4, Sedi7)
+)
+  ) %>%
+  mutate(
+    chisq = map_dbl(fit, ~ .x$statistic),
+    df = map_dbl(fit, ~ .x$df),
+    p_val = map_dbl(fit, ~ .x$p.value)
+  )
+#
+PctOP_model_summary <- PctOP_results %>%
+  mutate(
+    AIC = map_dbl(fit, ~ .x$AIC),
+    BIC = map_dbl(fit, ~ .x$BIC),
+    logLik = map_dbl(fit, ~ .x$logLik)
+  ) %>%
+  mutate(
+    Factors = case_when(
+      rand_name == "both" ~ "2 Random",
+      rand_name == "station" ~ "Position Random",
+      rand_name == "ar1" ~ "Repeated",
+      rand_name == "none" ~ "No Random"
+    ),
+    Dist = dist_name
+  ) %>%
+  dplyr::select(Factors, Dist, AIC, BIC, logLik, chisq, df, p_val, rand_name) %>%
+  mutate(ChiSq_df = chisq/df) %>%
+  # Arrange in increasing AIC (decreasing model ranking)
+  arrange(ChiSq_df)
+#
+#
+PctOP_best_aic <- min(PctOP_model_summary$ChiSq_df, na.rm = TRUE)
+PctOP_comparison_table <- PctOP_model_summary %>%
+  mutate(
+    Target = if_else(ChiSq_df == PctOP_best_aic, 1, 0),
+    Difference = round(ChiSq_df - PctOP_best_aic, 2),
+    Test = case_when(Factors == "No Random"  ~ abs(ChiSq_df-1), 
+                     TRUE ~ abs(ChiSq_df-0))) %>%
+  dplyr::select(Factors, Dist, AIC, ChiSq_df, Test, Target, Difference) %>%
+  arrange(Factors, Dist)
+#
+PctOP_comparison_table %>% gt() %>% 
+  tab_header(title = "Percent organic content - Position") %>% 
   cols_align(align = c("center"), columns = everything())
 #
 #
@@ -1134,6 +1867,68 @@ if (!(sheet_name %in% names(wb))) {
 } 
 #
 writeData(wb, sheet = sheet_name, x = FlowSum_comparison_table, startCol = 14, startRow = 4, headerStyle = bold_header_style)
+writeData(wb, sheet = sheet_name, x = FlowSum155_comparison_table, startCol = 23, startRow = 4, headerStyle = bold_header_style)
+#
+#
+#
+## Sedimentation
+sheet_name <- "Sediment"
+# Check if the sheet already exists
+if (!(sheet_name %in% names(wb))) {
+    addWorksheet(wb, sheet_name)
+} 
+#
+writeData(wb, sheet = sheet_name, x = Sedi_comparison_table, startCol = 14, startRow = 4, headerStyle = bold_header_style)
+#
+#
+## Organic Weight
+sheet_name <- "OrgWt"
+# Check if the sheet already exists
+if (!(sheet_name %in% names(wb))) {
+    addWorksheet(wb, sheet_name)
+} 
+#
+writeData(wb, sheet = sheet_name, x = Orwt_comparison_table, startCol = 14, startRow = 4, headerStyle = bold_header_style)
+#
+#
+## Percent Organic
+sheet_name <- "PctOrg"
+# Check if the sheet already exists
+if (!(sheet_name %in% names(wb))) {
+    addWorksheet(wb, sheet_name)
+} 
+#
+writeData(wb, sheet = sheet_name, x = PctO_comparison_table, startCol = 14, startRow = 4, headerStyle = bold_header_style)
+#
+#
+## Sedimentation - Position
+sheet_name <- "SediPos"
+# Check if the sheet already exists
+if (!(sheet_name %in% names(wb))) {
+    addWorksheet(wb, sheet_name)
+} 
+#
+writeData(wb, sheet = sheet_name, x = SediP_comparison_table, startCol = 14, startRow = 4, headerStyle = bold_header_style)
+#
+#
+## Organic Weight - Position
+sheet_name <- "OrgWtPos"
+# Check if the sheet already exists
+if (!(sheet_name %in% names(wb))) {
+    addWorksheet(wb, sheet_name)
+} 
+#
+writeData(wb, sheet = sheet_name, x = OrwtP_comparison_table, startCol = 14, startRow = 4, headerStyle = bold_header_style)
+#
+#
+## Percent Organic - Position
+sheet_name <- "PctOrgPos"
+# Check if the sheet already exists
+if (!(sheet_name %in% names(wb))) {
+    addWorksheet(wb, sheet_name)
+} 
+#
+writeData(wb, sheet = sheet_name, x = PctOP_comparison_table, startCol = 14, startRow = 4, headerStyle = bold_header_style)
 #
 #
 # Save workbook (overwrite = TRUE ensures updates)

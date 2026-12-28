@@ -1,0 +1,979 @@
+---
+title: "F5595 Final Flow Analyses"
+author: "ELevine"
+date: "`r Sys.Date()`"
+output: 
+  word_document: 
+    reference_docx: Monthly-Reports-template.docx
+    fig_caption: yes
+params:
+  Start_date: "2023-10-01"
+  End_date:   "2026-09-30"
+  Excel_name: "PBC_5595"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, cache = FALSE, warning = FALSE, message = FALSE)
+# make sure to check flow scale ranges when plotting Sal/Flow plots
+Estuary_code <- c("LW", "LW-L", "LW-R")
+Start_date <- as.Date(params$Start_date, format = "%Y-%m-%d")
+End_date <- as.Date(params$End_date, format = "%Y-%m-%d")
+Flow_sites <- c("LW")
+sheet_lookup <- c(LW = "LWSum")
+Summary_Excel_file_name <- params$Excel_name
+#
+#Packages
+if (!require("pacman")) {install.packages("pacman")}
+#p_unlock()
+pacman::p_load(odbc, DBI, dbplyr,
+  tidyverse, dplyr,  stringr, #DF manipulation
+  DT, openxlsx, readxl,        #Excel
+  lubridate, zoo,         #Dates
+  glmmTMB, purrr, emmeans, car, broom, multcomp, lmerTest,#Analyses
+  knitr, kableExtra, scales, gt, gtExtras, 
+  ggpubr, ggpattern, magick, flextable,
+  gridExtra, grid,
+  install = TRUE)
+#
+#
+#
+#
+```
+
+```{r FigureFormatting, include = FALSE}
+#
+PBC_sites <- c("LWL", "LWR")
+LWL_stations <- c("LWL1", "LWL2", "LWL3")
+LWR_stations <- c("LWR2", "LWR3", "LWR4")
+#
+#Shared formatting for figure consistency
+BaseForm <- theme_classic() +
+  theme(panel.border = element_rect(color = "black", fill = NA), #Add border
+        plot.margin = margin(b = 6, l = 6, t = 12, r = 12, unit = "pt"),
+        axis.title = element_text(family = "serif", color = "black", size = 17), 
+        axis.title.x = element_text(margin = margin(t = 12)), #Adjust axis title and text
+        axis.text = element_text(family = "serif", color = "black", size = 12), 
+        #axis.text.x = element_text(angle = 45, hjust = 0.9),
+        axis.line = element_line(color = "black"),
+        axis.ticks.length.x = unit(0.10, "cm"),
+        axis.ticks.length.y = unit(0.15, "cm"))
+Xnudge <- theme(axis.text.x = element_text(hjust = 1.1))
+
+Survey_legend <- theme(legend.position = "inside", legend.position.inside = c(.25, .97), legend.justification = c("left", "top"), legend.box.just = "left", #legend.box.spacing = unit(0.05, "lines"), #Adjust legend position
+                     legend.background = element_rect(color = "black", fill = "white", linetype = "solid"),
+                     legend.title = element_blank(), legend.key.spacing.y = unit(0.20, "lines"),
+                     legend.key.width = unit(0.0001, "pt"), legend.key.height = unit(0.000001, "pt"), #Adjust legend title and spacing
+                     legend.text = element_text(family = "serif", color = "black", size = 12))
+
+Legend <- theme(legend.position = "inside", legend.position.inside = c(.005, .97), legend.justification = c("left", "top"), legend.box.just = "left", legend.box.spacing = unit(0.15, "lines"), #Adjust legend position
+                     legend.background = element_rect(color = "black", fill = "white", linetype = "solid"),
+                     legend.title = element_blank(), legend.key.height = unit(0.7, "lines"), legend.key.spacing.y = unit(0.25, "lines"),
+                     legend.key.width = unit(1.5, "lines"), #Adjust legend title and spacing
+                     legend.text = element_text(family = "serif", color = "black", size = 12))
+
+FacetForm <- theme(strip.placement = "outside", strip.text.x.top = element_text(vjust = 1, hjust = 0, size = 13, family = "serif"), strip.clip = "off", panel.spacing.y = unit(0.5, "lines"), strip.background = element_blank())
+
+PlotTitle <- theme(plot.title = element_text(size = 13, family = "serif", margin = margin(b = 0.07, t = 0.025)))
+
+#Color and shape to station number
+Stat_pal <- c(rgb(0, 0, 228, maxColorValue = 255), rgb(245, 0, 0, maxColorValue = 255), rgb(0, 118, 0, maxColorValue = 255), rgb(102, 0, 102, maxColorValue = 255))
+Stations <- c("1" = "Station 1", "2" = "Station 2", "3" = "Station 3", "4" = "Station 4") 
+Station_fill <- scale_fill_manual("", labels = Stations, values = setNames(Stat_pal, 1:4), na.value = "#999999")
+Station_color <- scale_color_manual("", labels = Stations, values = setNames(Stat_pal, 1:4), na.value = "#999999")
+Station_shape <- scale_shape_manual("",labels = Stations, values = setNames(c(21, 25, 22, 23), 1:4))
+#
+#Sediment formatting
+Sediment_list <- c("Rate", "OrgContent", "OrgWt")
+Stat_pal2 <- c(rgb(0, 0, 228, maxColorValue = 255), rgb(245, 0, 0, maxColorValue = 255))
+Positions <- c("N" = "North", "S" = "South")
+Position_fill <- scale_fill_manual("", labels = Positions, values = Stat_pal2, na.value = "#999999")
+Position_color <- scale_color_manual("", labels = Positions, values = Stat_pal2, na.value = "#999999")
+#
+flow_preds <- seq(0, 6000, length.out = 10000)
+#
+# Hyperbolic model
+fit_flow_models <- function(flow_data, associated_data, flow_col = "Mean_Flow", other_col = "Mean_Salinity"){
+  # Assumptions:
+  # - flow_data: data frame with columns for Date, Station, and specified flow_col
+  # - associated_data: data frame with columns for Date, Station, and specified other_col
+  # - The function pairs each associated data station with each flow station by matching on Date
+  # - It performs an inner join on Date, so only matching time points are used
+  # - Requires at least 4 data points for fitting (to avoid underdetermined models)
+  station_col <- "Station"
+  time_col <- "Date"
+  # Get unique station IDs
+  other_stations <- unique(associated_data[[station_col]])
+  flow_stations <- unique(flow_data[[station_col]])
+  # Initialize a list to store results
+  results <- list()
+  data_lookup <- list()
+  
+  # Loop over each combination
+  for (other_station in other_stations) {
+    for (flow_station in flow_stations) {
+      # Subset salinity data for the current station
+      other_sub <- associated_data %>%
+        dplyr::filter(.data[[station_col]] == other_station) %>%
+        dplyr::select(all_of(time_col), !!other_col := all_of(other_col))
+      
+      # Subset flow data for the current station
+      flow_sub <- flow_data %>%
+        dplyr::filter(.data[[station_col]] == flow_station) %>%
+        dplyr::select(all_of(time_col), !!flow_col := all_of(flow_col))
+      
+      # Merge on time (inner join to get matching time points)
+      combined <- inner_join(other_sub, flow_sub, by = time_col) %>% tidyr::drop_na()
+      
+      # Get model name
+      model_name <- paste(
+        stringr::str_replace_all(other_station, "_", ""),
+        stringr::str_replace_all(flow_station, "_", ""),
+        sep = "_"
+      )
+      
+      # Store data_lookup table
+      if (nrow(combined) > 0) {
+        data_lookup[[model_name]] <- combined
+      }
+      
+      # Check if there are enough data points (at least 4 for NLS)
+      if (nrow(combined) >= 4) {
+        #
+        # Handling zero-flow days 
+        if (any(combined[[flow_col]] == 0, na.rm = TRUE)) {
+          combined[[flow_col]] <- combined[[flow_col]] + 0.001
+        }
+        # Build the formula dynamically
+        formula_str <- paste0(other_col, " ~ y0 + (a * b) / (b + ", flow_col, ")")
+        
+        # Attempt to fit the model
+        fit <- try(
+          nlsLM(
+            as.formula(formula_str),
+            data = combined,
+            start = list(
+              # Handling extreme outliers using 1% and 99% quantiles
+              y0 = quantile(combined[[other_col]], 0.01, na.rm = TRUE)[[1]], #min(combined[[other_col]], na.rm = TRUE),
+              a  = quantile(combined[[other_col]], 0.99, na.rm = TRUE)[[1]] - quantile(combined[[other_col]], 0.01, na.rm = TRUE)[[1]], #max(combined[[other_col]], na.rm = TRUE) - min(combined[[other_col]], na.rm = TRUE),
+              b  = median(combined[[flow_col]], na.rm = TRUE)
+            )
+          ),
+          silent = TRUE
+        )
+        results[[model_name]] <- combined
+        # Store the summary if fit succeeded, otherwise store an error message
+        if (!inherits(fit, "try-error")) {
+          results[[model_name]] <- list(
+            model = fit,
+            summary = summary(fit)
+          )
+        } else {
+          results[[model_name]] <- paste("Fit failed for data station", other_station, "and flow station", flow_station, ":", attr(fit, "condition")$message)
+        }
+      } else {
+        results[[model_name]] <- paste("Insufficient data for data station", other_station, "and flow station", flow_station, "(only", nrow(combined), "matching time points)")
+      }
+    }
+  }
+  # Print the list of all model names (combinations) that were attempted
+  print("Models attempted (otherStation_flowStation):")
+  print(names(results))
+  #assign("Model_data", results_data, envir = .GlobalEnv)
+  return(list(models = results,
+              data_lookup = data_lookup))
+}
+# Linear model
+fit_flow_turb_models <- function(flow_data,
+                                 associated_data,
+                                 flow_col = "Mean_Flow",
+                                 other_col = "Mean_Turbidity") {
+  
+  library(quantreg)
+  
+  station_col <- "Station"
+  time_col <- "Date"
+  
+  # Get unique station IDs
+  other_stations <- unique(associated_data[[station_col]])
+  flow_stations  <- unique(flow_data[[station_col]])
+  
+  # Initialize lists
+  results <- list()
+  data_lookup <- list()
+  
+  # Loop over each station combination
+  for (other_station in other_stations) {
+    for (flow_station in flow_stations) {
+      
+      # Subset associated data
+      other_sub <- associated_data %>%
+        dplyr::filter(.data[[station_col]] == other_station) %>%
+        dplyr::select(all_of(time_col), !!other_col := all_of(other_col))
+      
+      # Subset flow data
+      flow_sub <- flow_data %>%
+        dplyr::filter(.data[[station_col]] == flow_station) %>%
+        dplyr::select(all_of(time_col), !!flow_col := all_of(flow_col))
+      
+      # Merge by date
+      combined <- suppressWarnings(dplyr::inner_join(other_sub, flow_sub, by = time_col) %>%
+        tidyr::drop_na() %>%
+        mutate(logFlow = log10(.data[[flow_col]] + 1),
+               logOther = log10(.data[[other_col]] + 1)))
+      
+      # Model name
+      model_name <- paste(
+        stringr::str_replace_all(other_station, "_", ""),
+        stringr::str_replace_all(flow_station, "_", ""),
+        sep = "_"
+      )
+      
+      # Store merged data
+      if (nrow(combined) > 0) {
+        data_lookup[[model_name]] <- combined
+      }
+      
+      # Need at least 2 observations to fit a linear model
+      if (nrow(combined) >= 2) {
+        
+        # Fit model
+        fit <- try(
+          rq(logOther ~ logFlow + I(logFlow^2), tau = 0.95, data = combined),#lm(logOther ~ logFlow, data = combined),#lm(logOther ~ poly(logFlow, 2, raw = TRUE), data = combined),
+          silent = TRUE
+        )
+        
+        if (!inherits(fit, "try-error")) {
+          results[[model_name]] <- list(
+            model = fit,
+            summary = summary(fit)
+          )
+        } else {
+          results[[model_name]] <- paste(
+            "Fit failed for data station",
+            other_station,
+            "and flow station",
+            flow_station,
+            ":",
+            attr(fit, "condition")$message
+          )
+        }
+        
+      } else {
+        
+        results[[model_name]] <- paste(
+          "Insufficient data for data station",
+          other_station,
+          "and flow station",
+          "(only",
+          nrow(combined),
+          "matching time points)"
+        )
+      }
+    }
+  }
+  
+  print("Models attempted (otherStation_flowStation):")
+  print(names(results))
+  
+  return(list(
+    models = results,
+    data_lookup = data_lookup
+  ))
+}
+#
+filter_models <- function(results, models, mode = c("keep", "remove")) {
+  #
+  stopifnot(
+    is.list(results),
+    all(c("models", "data_lookup") %in% names(results))
+  )
+  #
+  mode <- match.arg(mode)
+  # Get model names
+  model_names <- names(results$models)
+  # Keep or remove models 
+  if (mode == "keep") {
+    valid_models <- intersect(models, model_names)
+    
+    if (length(valid_models) == 0) {
+      stop("None of the specified models were found in results$models.")
+    }
+    
+    if (length(valid_models) < length(models)) {
+      warning("Some requested models were not found and were ignored.")
+    }
+    
+    keep_names <- valid_models
+    
+  } else {  # mode == "remove"
+    
+    invalid_models <- setdiff(models, model_names)
+    if (length(invalid_models) > 0) {
+      warning("Some models to remove were not found and were ignored.")
+    }
+    
+    keep_names <- setdiff(model_names, models)
+  }
+  # Output filtered data
+  list(
+    models      = results$models[keep_names],
+    data_lookup = results$data_lookup[names(results$data_lookup) %in% keep_names]
+  )
+}
+#
+ggplot_hyperbolic_fit <- function(resultsdf, 
+                                  results, 
+                                  model_name,
+                                  flow_col = "Flow",
+                                  value_col = "Salinity",
+                                  Salinity_min = NULL, Salinity_max = NULL,
+                                  Flow_min = NULL, Flow_max = NULL) {
+  #
+  #
+  make_plot <- function(model_name) {
+    #
+    fit <- results[[model_name]]$summary
+    #
+    if (!(model_name %in% names(resultsdf))) {
+      stop("Model name not found in results.")
+    }
+    # Skip models that failed to fit
+    if (!inherits(fit, "summary.nls")) {
+      message("Skipping ", model_name, " (fit unsuccessful).")
+      return(NULL)
+    }
+    #
+    df <- resultsdf[[model_name]]
+    
+    if (!all(c(flow_col, value_col) %in% names(df)))
+      return(NULL)
+    
+    p <- coef(fit)
+    y0 <- p[1]
+    a  <- p[2]
+    b  <- p[3]
+    
+    xseq <- seq(min(df[[flow_col]]),
+                max(df[[flow_col]]),
+                length.out = 300)
+    
+    pred_df <- data.frame(
+      flow = xseq,
+      fitted = y0 + (a * b)/(b + xseq)
+    ) %>%
+      rename(!!flow_col := flow)
+    
+    ggplot(df,
+           aes(x = .data[[flow_col]],
+               y = .data[[value_col]])) +
+      {if(!is.null(Salinity_min) && !is.null(Salinity_max))
+        annotate("rect",
+                 xmin=-Inf,xmax=Inf,
+                 ymin=Salinity_min,ymax=Salinity_max,
+                 alpha=.6,fill="#B8FFB8")} +
+      {if(!is.null(Flow_min) && !is.null(Flow_max))
+        annotate("rect",
+                 xmin=Flow_min,xmax=Flow_max,
+                 ymin=-Inf,ymax=Inf,
+                 alpha=.6,fill="#97FFFF")} +
+      geom_point(color="gray30", size=2) +
+      geom_line(data=pred_df,
+                aes(x=.data[[flow_col]], y=fitted),
+                color="blue",
+                linewidth=1.2) +
+      scale_y_continuous(expand=c(.005,.1)) +
+      scale_x_continuous(expand=c(.005,.1)) +
+      labs(
+        title=model_name,
+        subtitle=paste0(
+          "y = ", round(y0,2),
+          " + (", round(a,2),
+          " × ", round(b,2),
+          ")/(", round(b,2), " + x)"
+        ),
+        x=flow_col,
+        y=value_col
+      ) +
+      theme_classic()
+  }
+  #
+  ## HANDLE "all" FIRST
+  ## =========================
+  ## Return a grid of all models
+  if (tolower(model_name) == "all") {
+    
+    plots <- lapply(names(resultsdf), make_plot)
+    
+    ## remove failed models
+    plots <- plots[!sapply(plots, is.null)]
+    
+    n <- length(plots)
+    
+    if (n == 0)
+      stop("No successful models to plot.")
+    
+    ncol <- ceiling(sqrt(n))
+    nrow <- ceiling(n / ncol)
+    
+    return(
+      patchwork::wrap_plots(
+        plots,
+        ncol = ncol,
+        nrow = nrow
+      )
+    )
+  }
+  
+  ## SINGLE MODEL PATH
+  ## =========================
+  if (!(model_name %in% names(resultsdf))) {
+    stop("Model name not found in results.")
+  }
+  
+  make_plot(model_name)
+}
+#
+#
+ggplot_quad_fit <- function(resultsdf, 
+                            results, 
+                            model_name,
+                            flow_col = "Flow",
+                            value_col = "Turbidity",
+                            Value_min = NULL, Value_max = NULL,
+                            Flow_min = NULL, Flow_max = NULL) {
+  #
+  #
+  make_plot <- function(model_name) {
+    #
+    fit <- results[[model_name]]$summary
+    #
+    if (!(model_name %in% names(resultsdf))) {
+      stop("Model name not found in results.")
+    }
+    # Skip models that failed to fit
+    if (!inherits(fit, "summary.rq")) {
+      message("Skipping ", model_name, " (fit unsuccessful).")
+      return(NULL)
+    }
+    #
+    df <- resultsdf[[model_name]]
+    df <- df %>%
+      mutate(logFlow = log10(.data[[flow_col]] + 1),
+             logOther = log10(.data[[value_col]] + 1))
+    
+    if (!all(c("logFlow", "logOther") %in% names(df)))#if (!all(c(flow_col, value_col) %in% names(df)))
+      return(NULL)
+    
+    # Extract coefficients
+    p <- coef(fit)
+    y0 <- p[1]
+    a  <- p[2]
+    b  <- p[3]
+    
+    # Range of original data
+    xseq <- seq(min(df[[flow_col]], na.rm = T),
+                max(df[[flow_col]], na.rm = T),
+                length.out = 1000)
+    log_x <- log10(xseq + 1)
+    
+    # Predict on log+1 scale
+    pred_df <- data.frame(
+      Flow = xseq,
+      logFlow = log_x,
+      fittedLog = y0 + a * log_x + b * log_x^2 #fitted = y0 + (a * b)/(b + xseq)
+    ) %>%
+      mutate(Other = (10^fittedLog) - 1)
+    
+    ggplot(df,
+           aes(x = .data[[flow_col]],
+               y = .data[[value_col]])) +
+      {if(!is.null(Value_min) && !is.null(Value_max))
+        annotate("rect",
+                 xmin=-Inf,xmax=Inf,
+                 ymin=Value_min,ymax=Value_max,
+                 alpha=.6,fill="#B8FFB8")} +
+      {if(!is.null(Flow_min) && !is.null(Flow_max))
+        annotate("rect",
+                 xmin=Flow_min,xmax=Flow_max,
+                 ymin=-Inf,ymax=Inf,
+                 alpha=.6,fill="#97FFFF")} +
+      geom_point(color="gray30", size=2) +
+      geom_line(data=pred_df,
+                aes(x=Flow, y=Other),#.data[[flow_col]], y=fitted),
+                color="blue",
+                linewidth=1.2) +
+      scale_y_continuous(expand=expansion(mult=c(0,0.05))) +
+      scale_x_continuous(expand=expansion(mult=c(0,0.05))) +
+      labs(
+        title=model_name,
+        subtitle=paste0("y = 10^[", round(y0, 2)," + (", round(a, 2), "*log(x))"," + (", round(b, 2), "*log(x)^2)] - 1"), #Normal scale
+        #paste0("log(y) = ", round(y0,2)," + (", round(a,2),"*log(x)) + (", round(b,2), "*log(x)^2)"), #Log scale
+        x=flow_col,
+        y=value_col
+      ) +
+      theme_classic()
+  }
+  #
+  ## HANDLE "all" FIRST
+  ## =========================
+  ## Return a grid of all models
+  if (tolower(model_name) == "all") {
+    
+    plots <- lapply(names(resultsdf), make_plot)
+    
+    ## remove failed models
+    plots <- plots[!sapply(plots, is.null)]
+    
+    n <- length(plots)
+    
+    if (n == 0)
+      stop("No successful models to plot.")
+    
+    ncol <- ceiling(sqrt(n))
+    nrow <- ceiling(n / ncol)
+    
+    return(
+      patchwork::wrap_plots(
+        plots,
+        ncol = ncol,
+        nrow = nrow
+      )
+    )
+  }
+  
+  ## SINGLE MODEL PATH
+  ## =========================
+  if (!(model_name %in% names(resultsdf))) {
+    stop("Model name not found in results.")
+  }
+  
+  make_plot(model_name)
+}
+#
+# Hyperbolic model
+fit_flow_models <- function(flow_data, associated_data, flow_col = "Mean_Flow", other_col = "Mean_Salinity"){
+  # Assumptions:
+  # - flow_data: data frame with columns for Date, Station, and specified flow_col
+  # - associated_data: data frame with columns for Date, Station, and specified other_col
+  # - The function pairs each associated data station with each flow station by matching on Date
+  # - It performs an inner join on Date, so only matching time points are used
+  # - Requires at least 4 data points for fitting (to avoid underdetermined models)
+  station_col <- "Station"
+  time_col <- "Date"
+  # Get unique station IDs
+  other_stations <- unique(associated_data[[station_col]])
+  flow_stations <- unique(flow_data[[station_col]])
+  # Initialize a list to store results
+  results <- list()
+  data_lookup <- list()
+  
+  # Loop over each combination
+  for (other_station in other_stations) {
+    for (flow_station in flow_stations) {
+      # Subset salinity data for the current station
+      other_sub <- associated_data %>%
+        dplyr::filter(.data[[station_col]] == other_station) %>%
+        dplyr::select(all_of(time_col), !!other_col := all_of(other_col))
+      
+      # Subset flow data for the current station
+      flow_sub <- flow_data %>%
+        dplyr::filter(.data[[station_col]] == flow_station) %>%
+        dplyr::select(all_of(time_col), !!flow_col := all_of(flow_col))
+      
+      # Merge on time (inner join to get matching time points)
+      combined <- inner_join(other_sub, flow_sub, by = time_col) %>% tidyr::drop_na()
+      
+      # Get model name
+      model_name <- paste(
+        stringr::str_replace_all(other_station, "_", ""),
+        stringr::str_replace_all(flow_station, "_", ""),
+        sep = "_"
+      )
+      
+      # Store data_lookup table
+      if (nrow(combined) > 0) {
+        data_lookup[[model_name]] <- combined
+      }
+      
+      # Check if there are enough data points (at least 4 for NLS)
+      if (nrow(combined) >= 4) {
+        #
+        # Handling zero-flow days 
+        if (any(combined[[flow_col]] == 0, na.rm = TRUE)) {
+          combined[[flow_col]] <- combined[[flow_col]] + 0.001
+        }
+        # Build the formula dynamically
+        formula_str <- paste0(other_col, " ~ y0 + (a * b) / (b + ", flow_col, ")")
+        
+        # Attempt to fit the model
+        fit <- try(
+          nlsLM(
+            as.formula(formula_str),
+            data = combined,
+            start = list(
+              # Handling extreme outliers using 1% and 99% quantiles
+              y0 = quantile(combined[[other_col]], 0.01, na.rm = TRUE)[[1]], #min(combined[[other_col]], na.rm = TRUE),
+              a  = quantile(combined[[other_col]], 0.99, na.rm = TRUE)[[1]] - quantile(combined[[other_col]], 0.01, na.rm = TRUE)[[1]], #max(combined[[other_col]], na.rm = TRUE) - min(combined[[other_col]], na.rm = TRUE),
+              b  = median(combined[[flow_col]], na.rm = TRUE)
+            )
+          ),
+          silent = TRUE
+        )
+        results[[model_name]] <- combined
+        # Store the summary if fit succeeded, otherwise store an error message
+        if (!inherits(fit, "try-error")) {
+          results[[model_name]] <- list(
+            model = fit,
+            summary = summary(fit)
+          )
+        } else {
+          results[[model_name]] <- paste("Fit failed for data station", other_station, "and flow station", flow_station, ":", attr(fit, "condition")$message)
+        }
+      } else {
+        results[[model_name]] <- paste("Insufficient data for data station", other_station, "and flow station", flow_station, "(only", nrow(combined), "matching time points)")
+      }
+    }
+  }
+  # Print the list of all model names (combinations) that were attempted
+  print("Models attempted (otherStation_flowStation):")
+  print(names(results))
+  #assign("Model_data", results_data, envir = .GlobalEnv)
+  return(list(models = results,
+              data_lookup = data_lookup))
+}
+# Linear model
+fit_flow_turb_models <- function(flow_data,
+                                 associated_data,
+                                 flow_col = "Mean_Flow",
+                                 other_col = "Mean_Turbidity") {
+  
+  library(quantreg)
+  
+  station_col <- "Station"
+  time_col <- "Date"
+  
+  # Get unique station IDs
+  other_stations <- unique(associated_data[[station_col]])
+  flow_stations  <- unique(flow_data[[station_col]])
+  
+  # Initialize lists
+  results <- list()
+  data_lookup <- list()
+  
+  # Loop over each station combination
+  for (other_station in other_stations) {
+    for (flow_station in flow_stations) {
+      
+      # Subset associated data
+      other_sub <- associated_data %>%
+        dplyr::filter(.data[[station_col]] == other_station) %>%
+        dplyr::select(all_of(time_col), !!other_col := all_of(other_col))
+      
+      # Subset flow data
+      flow_sub <- flow_data %>%
+        dplyr::filter(.data[[station_col]] == flow_station) %>%
+        dplyr::select(all_of(time_col), !!flow_col := all_of(flow_col))
+      
+      # Merge by date
+      combined <- suppressWarnings(dplyr::inner_join(other_sub, flow_sub, by = time_col) %>%
+                                     tidyr::drop_na() %>%
+                                     mutate(logFlow = log10(.data[[flow_col]] + 1),
+                                            logOther = log10(.data[[other_col]] + 1)))
+      
+      # Model name
+      model_name <- paste(
+        stringr::str_replace_all(other_station, "_", ""),
+        stringr::str_replace_all(flow_station, "_", ""),
+        sep = "_"
+      )
+      
+      # Store merged data
+      if (nrow(combined) > 0) {
+        data_lookup[[model_name]] <- combined
+      }
+      
+      # Need at least 2 observations to fit a linear model
+      if (nrow(combined) >= 2) {
+        
+        # Fit model
+        fit <- try(
+          rq(logOther ~ logFlow + I(logFlow^2), tau = 0.95, data = combined),#lm(logOther ~ logFlow, data = combined),#lm(logOther ~ poly(logFlow, 2, raw = TRUE), data = combined),
+          silent = TRUE
+        )
+        
+        if (!inherits(fit, "try-error")) {
+          results[[model_name]] <- list(
+            model = fit,
+            summary = summary(fit)
+          )
+        } else {
+          results[[model_name]] <- paste(
+            "Fit failed for data station",
+            other_station,
+            "and flow station",
+            flow_station,
+            ":",
+            attr(fit, "condition")$message
+          )
+        }
+        
+      } else {
+        
+        results[[model_name]] <- paste(
+          "Insufficient data for data station",
+          other_station,
+          "and flow station",
+          "(only",
+          nrow(combined),
+          "matching time points)"
+        )
+      }
+    }
+  }
+  
+  print("Models attempted (otherStation_flowStation):")
+  print(names(results))
+  
+  return(list(
+    models = results,
+    data_lookup = data_lookup
+  ))
+}
+
+#
+# Calculate flow at specified salinity (from HSM curves)
+flow_at_salinity_hyp2 <- function(results, target_sal, data_lookup) {
+  # results: output from fit_salinity_flow_models (list of summaries or error messages)
+  # target_sal: target salinity value
+  # data_lookup: named list of data frames used in each model
+  #              must include columns: salinity, flow
+  # Initialize a data frame to store results
+  flow_results <- data.frame(
+    salinity_station = character(),
+    flow_station = character(),
+    flow_min         = numeric(),
+    flow_max         = numeric(),
+    flow_at_target = numeric(),
+    status = character(),
+    stringsAsFactors = FALSE
+  )
+  # Loop through each result
+  for (model_name in names(results)) {
+    result <- results[[model_name]]
+    
+    # Split the model name to get salinity and flow stations (assuming format: sal_station_flow_station)
+    parts <- str_split(model_name, "_", n = 2)[[1]]
+    sal_station_clean <- parts[1]
+    flow_station_clean <- parts[2]
+    
+    flow_min <- NA
+    flow_max <- NA
+    flow_val <- NA
+    status   <- "Failed fit"
+    #
+    # Successful fit ----
+    if (is.list(result) &&
+    !is.null(result$summary) &&
+    inherits(result$summary, "summary.nls")) {
+      # Successful fit: extract coefficients and compute flow
+      p <- coef(result$model)
+      y0 <- p[1]
+      a  <- p[2]
+      b  <- p[3]
+      
+      if (target_sal <= y0) {
+        status <- "Target salinity < y0"
+      } else {
+        flow_val <- (a * b) / (target_sal - y0) - b
+        status <- "Success"
+      }
+    }
+    #
+    # All flow in ideal salinity range ----
+    if (is.na(flow_val) && model_name %in% names(data_lookup)) {
+      dat <- data_lookup[[model_name]]
+      
+      if (target_sal <= min(dat$Mean_Salinity, na.rm = TRUE) ||
+          target_sal >= max(dat$Mean_Salinity, na.rm = TRUE)) {
+        
+        flow_min <- min(dat$Mean_Flow, na.rm = TRUE)
+        flow_max <- max(dat$Mean_Flow, na.rm = TRUE)
+        status   <- "All flows within target range; returning flow bounds"
+        
+        if(target_sal <= min(dat$Mean_Salinity, na.rm = TRUE)){
+          flow_val <- flow_max
+        } else if(target_sal >= max(dat$Mean_Salinity, na.rm = TRUE)){
+          flow_val <- flow_min
+        }
+      }
+    }
+    # Append to results data frame ----
+    flow_results <- rbind(
+      flow_results, 
+      data.frame(
+        salinity_station = sal_station_clean,
+        flow_station = flow_station_clean,
+        flow_min = flow_min,
+        flow_max = flow_max,
+        flow_at_target = flow_val,
+        status = status,
+        stringsAsFactors = FALSE
+      ))
+  }
+  return(flow_results)
+}
+#
+#
+extract_model_coefficients <- function(models, sep = "_") {
+  
+  coef_df <- purrr::imap_dfr(models, function(model_info, model_name) {
+    
+    # Extract actual model ----
+    if (is.list(model_info) && "model" %in% names(model_info)) {
+      model <- model_info$model
+    } else {
+      model <- model_info
+    }
+    #
+    # Split model name -----
+    stations <- strsplit(model_name, sep, fixed = TRUE)[[1]]
+    
+    other_station <- stations[1]
+     flow_station <- if (length(stations) >= 2) stations[2] else NA_character_ #flow_station <- stations[2]
+    #
+    # Determine model type -----
+    model_type <- dplyr::case_when(
+      inherits(model, "rq") ~ "quantile",
+      inherits(model, "lm") ~ "linear",
+      inherits(model, "nls") ~ "nls",
+      TRUE ~ class(model)[1]
+    )
+    #
+    # Extract coefficents ------
+     coef_df <- tibble::tibble()
+     if (inherits(model, c("rq", "lm", "nls"))) {
+       
+       coefs <- tryCatch(
+         coef(model),
+         error = function(e) NULL
+       )
+       
+       if (!is.null(coefs)) {
+         coef_df <- tibble::as_tibble(as.list(coefs))
+       } else {
+         model_type <- "Failed fit"
+       }
+       
+     } else {
+       model_type <- "Failed fit"
+     }
+     
+     # Calculate R2 / pseudo-R2 ----
+     tau <- NA_real_                  
+     fit_stat <- NA_real_             
+     fit_stat_type <- NA_character_   
+     
+     if (model_type == "quantile" && ncol(coef_df) > 0) {
+       
+       tryCatch({
+         
+         tau <- model$tau
+         dat <- model$model
+         y <- model.response(dat)
+         yhat <- predict(model)
+         
+         rho <- function(u, tau) {
+           u * (tau - (u < 0))
+         }
+         
+         loss_model <- sum(rho(y - yhat, tau))
+         
+         yhat_null <- rep(
+           quantile(y, probs = tau, na.rm = TRUE),
+           length(y)
+         )
+         
+         loss_null <- sum(rho(y - yhat_null, tau))
+         
+         fit_stat <- 1 - loss_model / loss_null
+         fit_stat_type <- "pseudo-R2"
+         
+       }, error = function(e) {
+         fit_stat <<- NA_real_
+       })
+       
+     } else if (model_type == "linear" && ncol(coef_df) > 0) {
+       
+       tryCatch({
+         fit_stat <- summary(model)$r.squared
+         fit_stat_type <- "R2"
+       }, error = function(e) {
+         fit_stat <<- NA_real_
+       })
+       
+     } else if (model_type == "nls" && ncol(coef_df) > 0) {
+       
+       tryCatch({
+         
+         y <- model$m$resid() + model$m$fitted()
+         yhat <- model$m$fitted()
+         
+         fit_stat <- 1 - sum((y - yhat)^2) /
+           sum((y - mean(y, na.rm = TRUE))^2)
+         
+         fit_stat_type <- "R2-like"
+         
+       }, error = function(e) {
+         fit_stat <<- NA_real_
+       })
+     }
+    # Convert coefficient vector to one-row data frame
+    #coefs <- as.data.frame(model$coefficients) %>% rownames_to_column()
+    tibble::tibble(
+      model_name = model_name,
+      other_station = other_station,
+      flow_station = flow_station,
+      model_type = model_type,
+      tau = tau,
+      fit_stat = fit_stat,
+      fit_stat_type = fit_stat_type
+    ) %>%
+      dplyr::bind_cols(coef_df)
+
+  })
+  
+  coef_df %>% dplyr::select(where(~ !all(is.na(.))))
+}
+#
+#
+#
+```
+
+```{r Data gather from summary files, include=FALSE}
+#
+# Salinity 
+Sal_day_s <-  readWorkbook("Data/LWL_WQ_Data_report.xlsx", sheet = 'Sali_raw', detectDates = TRUE, check.names = TRUE)
+Sal_mon_s <-  readWorkbook("Data/LWL_WQ_Data_report.xlsx", sheet = 'MeanSalinity', detectDates = TRUE, check.names = TRUE)
+#
+# Sediment
+Sedi_sta <- readWorkbook("Data/LWL_WQ_Data.xlsx", sheet = 'Sediment_sta', detectDates = TRUE, check.names = TRUE)
+Sedi_pos <- readWorkbook("Data/LWL_WQ_Data.xlsx", sheet = 'Sediment_sec', detectDates = TRUE, check.names = TRUE)
+#
+Sedi_res <- readWorkbook("Output/LWL_Flow_Summary.xlsx", sheet = 'F_sedi_sta', detectDates = TRUE, check.names = TRUE)
+Sedi_pos_res <- readWorkbook("Output/LWL_Flow_Summary.xlsx", sheet = 'F_sedi_sec', detectDates = TRUE, check.names = TRUE)
+OrgWT_res <- readWorkbook("Output/LWL_Flow_Summary.xlsx", sheet = 'F_orwt_sta', detectDates = TRUE, check.names = TRUE)
+OrgW_pos_res <- readWorkbook("Output/LWL_Flow_Summary.xlsx", sheet = 'F_orwt_sec', detectDates = TRUE, check.names = TRUE)
+OrgPT_res <- readWorkbook("Output/LWL_Flow_Summary.xlsx", sheet = 'F_orpt_sta', detectDates = TRUE, check.names = TRUE)
+OrgP_pos_res <- readWorkbook("Output/LWL_Flow_Summary.xlsx", sheet = 'F_orpt_sec', detectDates = TRUE, check.names = TRUE)
+#
+#
+# Flow
+Flow_raw <- readWorkbook("Data/LWL_WQ_Data_report.xlsx", sheet = 'Flow_df', detectDates = TRUE, check.names = TRUE)
+Flow_mean_raw <- readWorkbook("Data/LWL_WQ_Data_report.xlsx", sheet = 'Flow_mean_df', detectDates = TRUE, check.names = TRUE)
+#
+# Turbidity
+Turb_day <- readWorkbook("Data/LWL_WQ_Data.xlsx", sheet = 'Turb_raw', detectDates = TRUE, check.names = TRUE)
+Turb_mon <- readWorkbook("Data/LWL_WQ_Data.xlsx", sheet = 'MeanTurbidity', detectDates = TRUE, check.names = TRUE)
+#
+#
+```
